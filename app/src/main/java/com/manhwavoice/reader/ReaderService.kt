@@ -476,8 +476,12 @@ class ReaderService : AccessibilityService() {
         }
     }
 
-    private fun fishSynth(text: String, style: SpeechStyle = SpeechStyle.NORMAL): File? = try {
-        FishTts.synthesize(this, prefs, text, style = style)
+    private suspend fun fishSynth(text: String, style: SpeechStyle = SpeechStyle.NORMAL): File? = try {
+        val file = FishTts.synthesizeSuspend(this, prefs, text, style = style)
+        FishTts.consumeFallbackNote()?.let { note -> scope.launch { toast(note) } }
+        file
+    } catch (c: CancellationException) {
+        throw c
     } catch (e: Exception) {
         Log.w(TAG, "Fish Audio failed: ${e.message}")
         val now = SystemClock.uptimeMillis()

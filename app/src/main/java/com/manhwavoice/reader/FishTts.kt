@@ -14,9 +14,11 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -39,18 +41,31 @@ object FishTts {
     private const val CACHE_DIR_NAME = "fish_cache"
     private const val CACHE_MAX_FILES = 240
     private const val CACHE_MAX_BYTES = 40L * 1024 * 1024
+    private const val S3_FREE_COOLDOWN_MS = 5L * 60 * 1000
+
+    @Volatile private var s3FreeCooldownUntil = 0L
+    private val pendingFallbackNote = AtomicReference<String?>(null)
 
     enum class Model(val id: String, val label: String, val subtitle: String, val free: Boolean) {
-        S3_FREE(MODEL_S3_FREE, "S3 Pro · Беспл.", "Новая, бесплатная, чистая дикция", true),
+        S21_FREE(MODEL_FREE, "S2.1 · Беспл.", "Бесплатная, быстрая и стабильная", true),
+        S3_FREE(MODEL_S3_FREE, "S3 Pro · Беспл.", "Бесплатная S3 (бывают очереди; при зависании — автопереход на S2.1)", true),
         S3_PAID(MODEL_S3_PAID, "S3 Pro", "Флагманская, минимальная задержка", false),
         DRAMA(MODEL_DRAMA, "Drama 3 🎭", "Актёрская игра и яркие эмоции", false),
-        S21_FREE(MODEL_FREE, "S2.1 · Беспл.", "Предыдущая бесплатная (резерв)", true),
         S21_PAID(MODEL_PAID, "S2.1 Pro", "Предыдущая платная", false);
 
         companion object {
-            fun byId(id: String?): Model = values().firstOrNull { it.id == id } ?: S3_FREE
+            fun byId(id: String?): Model = values().firstOrNull { it.id == id } ?: S21_FREE
         }
     }
+
+    /** Сбрасывает временный автооткат с s3-pro-free (например, когда пользователь сам переключил модель). */
+    fun resetFallback() {
+        s3FreeCooldownUntil = 0L
+        pendingFallbackNote.set(null)
+    }
+
+    /** Возвращает и очищает уведомление об автопереходе s3-pro-free → s2.1-pro-free. */
+    fun consumeFallbackNote(): String? = pendingFallbackNote.getAndSet(null)
 
     class FishError(message: String, val statusCode: Int = 0, val retryAfterMs: Long = 0L) : Exception(message)
 
@@ -65,7 +80,7 @@ object FishTts {
     fun model(p: SharedPreferences): String {
         val saved = p.getString(Prefs.KEY_FISH_MODEL, null)
         if (!saved.isNullOrBlank()) return saved
-        return if (p.getBoolean(Prefs.KEY_FISH_FREE, true)) MODEL_S3_FREE else MODEL_S3_PAID
+        return if (p.getBoolean(Prefs.KEY_FISH_FREE, true)) MODEL_FREE else MODEL_S3_PAID
     }
 
     /** ID голоса для стиля: рассказчик и мысли могут звучать вторым голосом, если он выбран. */
@@ -111,7 +126,8 @@ object FishTts {
         }
 
     /**
-     * Синтезирует фразу в mp3-файл (с дисковым LRU-кэшем и мягким повтором при 429/503/сбое сети).
+     * Синтезирует фразу в mp3-файл (с дисковым LRU-кэшем, короткими таймаутами на бесплатных
+     * моделях и автопереходом s3-pro-free → s2.1-pro-free при зависании/ошибке).
      * Возвращает кэшированный файл — удалять его после проигрывания НЕ нужно.
      * Блокирующий вызов — не из главного потока.
      */
@@ -120,40 +136,78 @@ object FishTts {
         p: SharedPreferences,
         text: String,
         voiceOverride: String? = null,
-        style: SpeechStyle = SpeechStyle.NORMAL
+        style: SpeechStyle = SpeechStyle.NORMAL,
+        allowFallback: Boolean = true,
+        connRef: AtomicReference<HttpURLConnection?>? = null,
+        bypassCache: Boolean = false
     ): File {
         val key = p.getString(Prefs.KEY_FISH_KEY, "").orEmpty().trim()
         if (key.isEmpty()) throw FishError("не указан API-ключ Fish Audio (раздел «Голос»)")
         val voice = if (voiceOverride != null) normalizeVoiceId(voiceOverride) else voiceFor(p, style)
-        val modelId = model(p)
+        val requestedModel = model(p)
+        val modelId = if (allowFallback && requestedModel == MODEL_S3_FREE && System.currentTimeMillis() < s3FreeCooldownUntil) {
+            MODEL_FREE
+        } else {
+            requestedModel
+        }
         val (apiRate, _) = splitSpeed(Prefs.rate(p), isFreeModel(modelId))
 
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
         val cacheKey = sha256("$modelId|$voice|${String.format(Locale.US, "%.2f", apiRate)}|$text")
         val cached = File(cacheDir, "$cacheKey.mp3")
-        if (cached.exists() && cached.length() >= 100) {
+        if (!bypassCache && cached.exists() && cached.length() >= 100) {
             cached.setLastModified(System.currentTimeMillis())
             return cached
         }
 
         val tmp = File(cacheDir, "$cacheKey.${System.nanoTime()}.tmp")
         try {
-            requestWithRetry(key, modelId, voice, apiRate, text, tmp)
+            val usedModel = requestWithRetry(key, modelId, voice, apiRate, text, tmp, allowFallback, connRef)
             if (tmp.length() < 100) {
                 tmp.delete()
                 throw FishError("Fish Audio вернул пустой звук")
             }
-            cached.delete()
-            if (!tmp.renameTo(cached)) {
-                tmp.copyTo(cached, overwrite = true)
+            val finalKey = if (usedModel == modelId) cacheKey
+            else sha256("$usedModel|$voice|${String.format(Locale.US, "%.2f", apiRate)}|$text")
+            val finalFile = File(cacheDir, "$finalKey.mp3")
+            finalFile.delete()
+            if (!tmp.renameTo(finalFile)) {
+                tmp.copyTo(finalFile, overwrite = true)
                 tmp.delete()
             }
-            cached.setLastModified(System.currentTimeMillis())
+            finalFile.setLastModified(System.currentTimeMillis())
             trimCache(cacheDir)
-            return cached
+            return finalFile
         } catch (e: Exception) {
             tmp.delete()
             throw e
+        }
+    }
+
+    /** Отменяемая обёртка над [synthesize]: при отмене корутины сразу закрывает сокет. */
+    suspend fun synthesizeSuspend(
+        context: Context,
+        p: SharedPreferences,
+        text: String,
+        voiceOverride: String? = null,
+        style: SpeechStyle = SpeechStyle.NORMAL,
+        allowFallback: Boolean = true,
+        bypassCache: Boolean = false
+    ): File {
+        val connRef = AtomicReference<HttpURLConnection?>(null)
+        return suspendCancellableCoroutine { cont ->
+            val thread = Thread {
+                val r = runCatching { synthesize(context, p, text, voiceOverride, style, allowFallback, connRef, bypassCache) }
+                if (cont.isActive) {
+                    r.onSuccess { cont.resume(it) }
+                        .onFailure { cont.resumeWith(Result.failure(it)) }
+                }
+            }.apply { name = "fish-tts"; isDaemon = true }
+            cont.invokeOnCancellation {
+                runCatching { connRef.getAndSet(null)?.disconnect() }
+                thread.interrupt()
+            }
+            thread.start()
         }
     }
 
@@ -163,38 +217,51 @@ object FishTts {
         voice: String,
         apiRate: Float,
         text: String,
-        outFile: File
-    ) {
+        outFile: File,
+        allowFallback: Boolean,
+        connRef: AtomicReference<HttpURLConnection?>?
+    ): String {
         var activeModel = modelId
         var lastError: Exception? = null
         var fellBack = false
-        for (attempt in 0 until 3) {
+        val maxAttempts = if (allowFallback) 3 else 1
+        for (attempt in 0 until maxAttempts) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
             try {
-                doRequest(key, activeModel, voice, apiRate, text, outFile)
-                return
+                doRequest(key, activeModel, voice, apiRate, text, outFile, connRef)
+                return activeModel
             } catch (e: FishError) {
                 lastError = e
-                // Если s3-pro-free вернула 400/402/403/404/422 (ограничение тарифа/модели) —
-                // один раз пробуем резервную бесплатную s2.1-pro-free
-                if (!fellBack && activeModel == MODEL_S3_FREE && e.statusCode in setOf(400, 402, 403, 404, 422)) {
+                // На s3-pro-free часто бывают очереди/таймауты или ограничения — сразу уходим на быструю s2.1-pro-free
+                if (allowFallback && !fellBack && activeModel == MODEL_S3_FREE && e.statusCode != 401) {
+                    s3FreeCooldownUntil = System.currentTimeMillis() + S3_FREE_COOLDOWN_MS
+                    pendingFallbackNote.set("S3 Pro Беспл.: ${e.message}. Временно переключил на S2.1 Беспл.")
                     activeModel = MODEL_FREE
                     fellBack = true
                     continue
                 }
-                if (attempt < 2 && (e.statusCode == 429 || e.statusCode == 503 || e.statusCode >= 500)) {
-                    val waitMs = if (e.retryAfterMs > 0L) e.retryAfterMs.coerceIn(300L, 4000L)
-                    else 800L * (attempt + 1)
+                if (attempt + 1 < maxAttempts && (e.statusCode == 429 || e.statusCode == 503 || e.statusCode >= 500)) {
+                    val waitMs = if (e.retryAfterMs > 0L) e.retryAfterMs.coerceIn(300L, 3000L)
+                    else 700L * (attempt + 1)
                     Thread.sleep(waitMs)
                     continue
                 }
                 throw e
             } catch (e: IOException) {
                 lastError = e
-                if (attempt < 2) {
+                val reason = if (e is SocketTimeoutException) "слишком долгий ответ (таймаут)" else "обрыв связи"
+                if (allowFallback && !fellBack && activeModel == MODEL_S3_FREE) {
+                    s3FreeCooldownUntil = System.currentTimeMillis() + S3_FREE_COOLDOWN_MS
+                    pendingFallbackNote.set("S3 Pro Беспл.: $reason. Временно переключил на S2.1 Беспл.")
+                    activeModel = MODEL_FREE
+                    fellBack = true
+                    continue
+                }
+                if (attempt + 1 < maxAttempts) {
                     Thread.sleep(500L * (attempt + 1))
                     continue
                 }
-                throw e
+                throw if (e is SocketTimeoutException) FishError("сервер не ответил вовремя ($reason)") else e
             }
         }
         throw lastError ?: FishError("нет связи с Fish Audio")
@@ -217,16 +284,20 @@ object FishTts {
         voice: String,
         apiRate: Float,
         text: String,
-        outFile: File
+        outFile: File,
+        connRef: AtomicReference<HttpURLConnection?>?
     ) {
         val body = buildRequestBody(text, modelId, voice, apiRate)
+        val free = isFreeModel(modelId)
 
         val conn = URL(API).openConnection() as HttpURLConnection
+        connRef?.set(conn)
         try {
             conn.requestMethod = "POST"
             conn.doOutput = true
-            conn.connectTimeout = 15000
-            conn.readTimeout = 60000
+            // Для бесплатной s3-pro-free короткий таймаут: если очередь висит >8 с — сразу переключаемся на s2.1
+            conn.connectTimeout = if (free) 7000 else 10000
+            conn.readTimeout = if (modelId == MODEL_S3_FREE) 8000 else if (free) 15000 else 25000
             conn.setRequestProperty("Authorization", "Bearer $key")
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("model", modelId)
@@ -255,6 +326,7 @@ object FishTts {
             }
             conn.inputStream.use { input -> outFile.outputStream().use { input.copyTo(it) } }
         } finally {
+            connRef?.compareAndSet(conn, null)
             conn.disconnect()
         }
     }

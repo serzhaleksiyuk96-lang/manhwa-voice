@@ -124,11 +124,13 @@ object StyleDetector {
 
         // 2. Крик / сильный всплеск эмоций
         val bigFont = medianLetterH > 0 && letterH >= (medianLetterH * 1.35f)
+        val hugeFont = medianLetterH > 0 && letterH >= (medianLetterH * 1.75f)
         val strongExcl = "!!" in trimmed || "?!" in trimmed || "!?" in trimmed
         val hasExcl = '!' in trimmed
         if (shape == BubbleShape.SPIKY) return SpeechStyle.SHOUT
         if (tint == BubbleTint.RED && (hasExcl || allCaps)) return SpeechStyle.SHOUT
-        if (bigFont && (hasExcl || '?' in trimmed || allCaps || !hasBubble)) return SpeechStyle.SHOUT
+        if (bigFont && (hasExcl || '?' in trimmed)) return SpeechStyle.SHOUT
+        if (hugeFont && (hasBubble || allCaps)) return SpeechStyle.SHOUT
         if (strongExcl) return SpeechStyle.SHOUT
 
         // 3. Рассказчик (прямоугольная рамка, тёплая плашка или длинный повествовательный текст без пузыря)

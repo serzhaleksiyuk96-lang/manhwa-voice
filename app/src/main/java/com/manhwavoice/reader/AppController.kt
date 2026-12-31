@@ -212,13 +212,49 @@ class AppController(private val activity: ComponentActivity) {
 
     var fishStatus by mutableStateOf<String?>(null)
         private set
+    var fishModelTestStatus by mutableStateOf<String?>(null)
+        private set
 
     fun setFishModel(m: FishTts.Model) {
+        FishTts.resetFallback()
+        fishModelTestStatus = null
         prefs.edit()
             .putString(Prefs.KEY_FISH_MODEL, m.id)
             .putBoolean(Prefs.KEY_FISH_FREE, m.free)
             .apply()
         touch()
+    }
+
+    /** Проверяет именно выбранную модель без скрытого автоотката и показывает скорость или точную ошибку. */
+    fun testFishModel() {
+        if (fishKey.isEmpty()) {
+            toast("Сначала вставьте API-ключ Fish Audio")
+            return
+        }
+        stopAudio()
+        val m = fishModel
+        val tag = "__model_test__"
+        playingId = tag
+        fishModelTestStatus = "Проверяю ${m.label}…"
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        scope.launch {
+            val r = runCatching {
+                FishTts.synthesizeSuspend(activity, prefs, SAMPLE_SHORT, allowFallback = false, bypassCache = true)
+            }
+            val sec = (android.os.SystemClock.elapsedRealtime() - t0) / 1000f
+            r.onSuccess { file ->
+                fishModelTestStatus = String.format(java.util.Locale.US, "✅ %s работает (%.1f с)", m.label, sec)
+                if (playingId != tag) return@onSuccess
+                val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs), FishTts.isFreeModel(prefs))
+                player = FishTts.playOnce(file, clientSpeed) {
+                    activity.runOnUiThread { if (playingId == tag) { player = null; playingId = null } }
+                }
+            }.onFailure {
+                playingId = null
+                val msg = (it as? FishTts.FishError)?.message ?: "нет связи"
+                fishModelTestStatus = "❌ ${m.label}: $msg"
+            }
+        }
     }
 
     fun clearFishCache() {

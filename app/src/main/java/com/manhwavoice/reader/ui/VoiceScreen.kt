@@ -440,8 +440,38 @@ private fun KeyCard(c: AppController) {
         }
         Spacer(Modifier.height(8.dp))
         val curModel = c.fishModel
-        Text("Модель озвучки", color = Palette.TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-        Text(curModel.subtitle, color = Palette.TextDim, fontSize = 12.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Модель озвучки", color = Palette.TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(curModel.subtitle, color = Palette.TextDim, fontSize = 12.sp)
+            }
+            if (key.isNotEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "▶ Тест",
+                    color = Palette.VioletLight,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Palette.SurfaceHigh)
+                        .clickable { c.testFishModel() }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+        c.fishModelTestStatus?.let { st ->
+            Spacer(Modifier.height(6.dp))
+            Text(
+                st,
+                color = when {
+                    st.startsWith("❌") -> Palette.Red
+                    st.startsWith("✅") -> Palette.Green
+                    else -> Palette.TextDim
+                },
+                fontSize = 12.sp
+            )
+        }
         Spacer(Modifier.height(8.dp))
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FishTts.Model.values().forEach { m ->

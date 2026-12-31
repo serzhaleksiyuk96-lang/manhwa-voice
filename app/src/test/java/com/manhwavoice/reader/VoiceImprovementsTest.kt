@@ -180,6 +180,11 @@ class VoiceImprovementsTest {
             SpeechStyle.NORMAL,
             StyleDetector.classify("Я пойду туда завтра.", allCaps = true, hasBubble = true, shape = BubbleShape.OVAL, tint = BubbleTint.NEUTRAL, letterH = 20, medianLetterH = 20)
         )
+        // Крупный заголовок без восклицания вне пузыря — НЕ должен ложно считаться криком
+        assertEquals(
+            SpeechStyle.NORMAL,
+            StyleDetector.classify("Глава пятая", allCaps = false, hasBubble = false, shape = null, tint = BubbleTint.NEUTRAL, letterH = 30, medianLetterH = 20)
+        )
         // Крупный шрифт + восклицание → SHOUT
         assertEquals(
             SpeechStyle.SHOUT,
