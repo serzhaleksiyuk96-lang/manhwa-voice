@@ -227,14 +227,23 @@ class VoiceImprovementsTest {
     }
 
     @Test
-    fun fishSpeedSplittingCapsApiSpeed() {
-        assertEquals(1.0f to 1.0f, FishTts.splitSpeed(1.0f))
-        assertEquals(1.25f to 1.0f, FishTts.splitSpeed(1.25f))
-        val (api, client) = FishTts.splitSpeed(1.5f)
+    fun fishSpeedSplittingCapsApiSpeedAndOmitsProsodyOnFreeModels() {
+        // Платные модели: до 1.25× в API, остальное на клиенте
+        assertEquals(1.0f to 1.0f, FishTts.splitSpeed(1.0f, isFreeModel = false))
+        assertEquals(1.25f to 1.0f, FishTts.splitSpeed(1.25f, isFreeModel = false))
+        val (api, client) = FishTts.splitSpeed(1.5f, isFreeModel = false)
         assertEquals(1.25f, api, 0.001f)
         assertEquals(1.2f, client, 0.001f)
-        val (api2, client2) = FishTts.splitSpeed(2.0f)
+        val (api2, client2) = FishTts.splitSpeed(2.0f, isFreeModel = false)
         assertEquals(1.25f, api2, 0.001f)
         assertEquals(1.6f, client2, 0.001f)
+
+        // Бесплатные модели (s3-pro-free / s2.1-pro-free): всегда 1.0× в API, полная скорость плеером
+        assertTrue(FishTts.isFreeModel(FishTts.MODEL_S3_FREE))
+        assertTrue(FishTts.isFreeModel(FishTts.MODEL_FREE))
+        assertFalse(FishTts.isFreeModel(FishTts.MODEL_S3_PAID))
+        assertFalse(FishTts.isFreeModel(FishTts.MODEL_DRAMA))
+        assertEquals(1.0f to 1.5f, FishTts.splitSpeed(1.5f, isFreeModel = true))
+        assertEquals(1.0f to 0.8f, FishTts.splitSpeed(0.8f, isFreeModel = true))
     }
 }

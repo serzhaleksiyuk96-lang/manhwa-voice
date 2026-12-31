@@ -443,11 +443,12 @@ class ReaderService : AccessibilityService() {
         }
 
         /**
-         * Fish Audio: до FISH_PREFETCH реплик готовятся заранее, но одновременно в сеть уходит
-         * не больше 2 запросов (Semaphore), чтобы бесплатная модель не ловила 429.
+         * Fish Audio: до FISH_PREFETCH реплик готовятся заранее; на бесплатных моделях в сеть
+         * уходит строго 1 запрос за раз (иначе Fish Audio отдаёт 429 concurrency_exceeded),
+         * на платных — до 2 параллельно.
          */
         private suspend fun runFish() = coroutineScope {
-            val netLimit = Semaphore(2)
+            val netLimit = Semaphore(if (FishTts.isFreeModel(prefs)) 1 else 2)
             val play = Channel<Pair<Utterance, Deferred<File?>>>(Channel.UNLIMITED)
             launch {
                 for (u in ch) {
@@ -463,7 +464,7 @@ class ReaderService : AccessibilityService() {
                 setState(State.SPEAKING)
                 highlightFor(u)
                 if (file != null) {
-                    val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs))
+                    val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs), FishTts.isFreeModel(prefs))
                     if (!FishTts.play(file, clientSpeed, u.style, Prefs.audioFx(prefs))) {
                         speak(u.systemSay, u.style) { highlightFor(u) }
                     }

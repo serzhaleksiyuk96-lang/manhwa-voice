@@ -357,7 +357,7 @@ class AppController(private val activity: ComponentActivity) {
             }
             r.onSuccess { file ->
                 if (playingId != tag) return@onSuccess
-                val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs))
+                val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs), FishTts.isFreeModel(prefs))
                 player = FishTts.playOnce(file, clientSpeed) {
                     activity.runOnUiThread { if (playingId == tag) { player = null; playingId = null } }
                 }

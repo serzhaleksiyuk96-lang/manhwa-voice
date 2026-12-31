@@ -52,7 +52,7 @@ object FishTts {
         }
     }
 
-    class FishError(message: String, val statusCode: Int = 0) : Exception(message)
+    class FishError(message: String, val statusCode: Int = 0, val retryAfterMs: Long = 0L) : Exception(message)
 
     fun enabled(p: SharedPreferences) = p.getString(Prefs.KEY_ENGINE, null) == ENGINE_ID
 
@@ -75,16 +75,40 @@ object FishTts {
         return narrator.ifEmpty { normalizeVoiceId(p.getString(Prefs.KEY_FISH_VOICE, "").orEmpty()) }
     }
 
+    fun isFreeModel(modelId: String) = modelId.endsWith("-free")
+
+    fun isFreeModel(p: SharedPreferences) = isFreeModel(model(p))
+
     /**
-     * Скорость делится на две части: в API отдаём не выше 1.25× (нейросеть сохраняет
-     * чёткую дикцию), а остаток докручиваем плеером через PlaybackParams.
+     * Скорость делится на две части:
+     *  - на бесплатных моделях (`s3-pro-free`, `s2.1-pro-free`) Fish Audio запрещает кастомный
+     *    `prosody.speed != 1.0` (отдаёт HTTP 400 unsupported_parameter), поэтому в API всегда
+     *    идёт стандартная 1.0× (без поля prosody), а нужную скорость задаём на клиенте плеером;
+     *  - на платных моделях отдаём в API до 1.25× для чистой дикции, остаток — плеером.
      */
-    fun splitSpeed(targetRate: Float): Pair<Float, Float> {
+    fun splitSpeed(targetRate: Float, isFreeModel: Boolean = false): Pair<Float, Float> {
         val r = targetRate.coerceIn(0.5f, 2.0f)
+        if (isFreeModel) return 1.0f to r
         val api = r.coerceAtMost(API_MAX_SPEED)
         val client = (r / api).coerceIn(0.5f, 2.0f)
         return api to client
     }
+
+    /** Собирает JSON-тело запроса к POST /v1/tts (проверяется тестами). */
+    internal fun buildRequestBody(text: String, modelId: String, voice: String, apiRate: Float): JSONObject =
+        JSONObject().apply {
+            put("text", text)
+            put("format", "mp3")
+            put("mp3_bitrate", 128)   // 128 кбит/с: чистые русские шипящие, ~20 КБ разницы на фразу
+            put("latency", "balanced")
+            put("normalize", true)
+            put("language", "ru")
+            if (voice.isNotEmpty()) put("reference_id", voice)
+            // Бесплатные модели Fish Audio не поддерживают кастомный prosody (отдают 400)
+            if (!isFreeModel(modelId) && abs(apiRate - 1.0f) > 0.01f) {
+                put("prosody", JSONObject().put("speed", apiRate.toDouble()))
+            }
+        }
 
     /**
      * Синтезирует фразу в mp3-файл (с дисковым LRU-кэшем и мягким повтором при 429/503/сбое сети).
@@ -102,7 +126,7 @@ object FishTts {
         if (key.isEmpty()) throw FishError("не указан API-ключ Fish Audio (раздел «Голос»)")
         val voice = if (voiceOverride != null) normalizeVoiceId(voiceOverride) else voiceFor(p, style)
         val modelId = model(p)
-        val (apiRate, _) = splitSpeed(Prefs.rate(p))
+        val (apiRate, _) = splitSpeed(Prefs.rate(p), isFreeModel(modelId))
 
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
         val cacheKey = sha256("$modelId|$voice|${String.format(Locale.US, "%.2f", apiRate)}|$text")
@@ -143,32 +167,48 @@ object FishTts {
     ) {
         var activeModel = modelId
         var lastError: Exception? = null
-        for (attempt in 0 until 2) {
+        var fellBack = false
+        for (attempt in 0 until 3) {
             try {
                 doRequest(key, activeModel, voice, apiRate, text, outFile)
                 return
             } catch (e: FishError) {
                 lastError = e
-                // Если новый бесплатный alias модели недоступен на аккаунте — пробуем s2.1-pro-free
-                if (attempt == 0 && activeModel == MODEL_S3_FREE && (e.statusCode == 400 || e.statusCode == 404)) {
+                // Если s3-pro-free вернула 400/402/403/404/422 (ограничение тарифа/модели) —
+                // один раз пробуем резервную бесплатную s2.1-pro-free
+                if (!fellBack && activeModel == MODEL_S3_FREE && e.statusCode in setOf(400, 402, 403, 404, 422)) {
                     activeModel = MODEL_FREE
+                    fellBack = true
                     continue
                 }
-                if (attempt == 0 && (e.statusCode == 429 || e.statusCode == 503 || e.statusCode >= 500)) {
-                    Thread.sleep(650)
+                if (attempt < 2 && (e.statusCode == 429 || e.statusCode == 503 || e.statusCode >= 500)) {
+                    val waitMs = if (e.retryAfterMs > 0L) e.retryAfterMs.coerceIn(300L, 4000L)
+                    else 800L * (attempt + 1)
+                    Thread.sleep(waitMs)
                     continue
                 }
                 throw e
             } catch (e: IOException) {
                 lastError = e
-                if (attempt == 0) {
-                    Thread.sleep(450)
+                if (attempt < 2) {
+                    Thread.sleep(500L * (attempt + 1))
                     continue
                 }
                 throw e
             }
         }
         throw lastError ?: FishError("нет связи с Fish Audio")
+    }
+
+    private fun parseErrorDetails(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return runCatching {
+            val j = JSONObject(raw)
+            j.optString("message").takeIf { it.isNotBlank() }
+                ?: j.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: j.optString("detail").takeIf { it.isNotBlank() }
+                ?: raw.trim()
+        }.getOrElse { raw.trim() }.take(150)
     }
 
     private fun doRequest(
@@ -179,16 +219,7 @@ object FishTts {
         text: String,
         outFile: File
     ) {
-        val body = JSONObject().apply {
-            put("text", text)
-            put("format", "mp3")
-            put("mp3_bitrate", 128)   // 128 кбит/с: чистые русские шипящие, ~20 КБ разницы на фразу
-            put("latency", "balanced")
-            put("normalize", true)
-            put("language", "ru")
-            if (voice.isNotEmpty()) put("reference_id", voice)
-            put("prosody", JSONObject().put("speed", apiRate.toDouble()))
-        }
+        val body = buildRequestBody(text, modelId, voice, apiRate)
 
         val conn = URL(API).openConnection() as HttpURLConnection
         try {
@@ -203,20 +234,23 @@ object FishTts {
 
             val code = conn.responseCode
             if (code != 200) {
-                val details = runCatching {
-                    conn.errorStream?.bufferedReader()?.use { it.readText() }
-                        ?.let { JSONObject(it).optString("message") }
-                }.getOrNull().orEmpty()
+                val rawErr = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull()
+                val details = parseErrorDetails(rawErr)
+                val errCode = conn.getHeaderField("x-fish-error-code").orEmpty()
+                val retrySec = conn.getHeaderField("Retry-After")?.trim()?.toDoubleOrNull()
+                val retryMs = if (retrySec != null && retrySec > 0) (retrySec * 1000).toLong() else 0L
+                val suffix = listOf(errCode, details).filter { it.isNotBlank() }.joinToString(": ")
                 throw FishError(
                     when (code) {
                         401 -> "неверный API-ключ Fish Audio"
                         402 -> "на счёте Fish Audio нет денег — выберите бесплатную модель или пополните баланс"
-                        404 -> "голос или модель не найдены — проверьте настройки голоса"
+                        404 -> "голос или модель не найдены" + (if (suffix.isNotBlank()) " ($suffix)" else "")
                         429 -> "слишком много запросов к Fish Audio, попробуйте позже"
                         503 -> "сервер Fish Audio перегружен, попробуйте позже"
-                        else -> "Fish Audio ответил $code ${details.take(120)}"
+                        else -> "Fish Audio ответил $code" + (if (suffix.isNotBlank()) " — $suffix" else "")
                     },
-                    code
+                    code,
+                    retryMs
                 )
             }
             conn.inputStream.use { input -> outFile.outputStream().use { input.copyTo(it) } }
@@ -321,7 +355,7 @@ object FishTts {
         }
     }
 
-    private fun preparePlayer(file: File, clientSpeed: Float, style: SpeechStyle, enableFx: Boolean): Pair<MediaPlayer, FxBundle> {
+    private fun preparePlayer(file: File, style: SpeechStyle, enableFx: Boolean): Pair<MediaPlayer, FxBundle> {
         val mp = MediaPlayer().apply {
             setAudioAttributes(
                 AudioAttributes.Builder()
@@ -331,12 +365,18 @@ object FishTts {
             )
             setDataSource(file.absolutePath)
             prepare()
-            if (abs(clientSpeed - 1f) > 0.02f) {
-                runCatching { playbackParams = playbackParams.setSpeed(clientSpeed) }
-            }
         }
         val fx = attachEffects(mp, style, enableFx)
         return mp to fx
+    }
+
+    private fun startWithSpeed(mp: MediaPlayer, clientSpeed: Float) {
+        // Сначала start(), затем playbackParams: установка speed до listeners на ряде Android-устройств
+        // неявно запускает воспроизведение раньше времени
+        mp.start()
+        if (abs(clientSpeed - 1f) > 0.02f) {
+            runCatching { mp.playbackParams = mp.playbackParams.setSpeed(clientSpeed) }
+        }
     }
 
     /**
@@ -350,7 +390,7 @@ object FishTts {
         enableFx: Boolean = true
     ): Boolean {
         val prepared = withContext(Dispatchers.IO) {
-            runCatching { preparePlayer(file, clientSpeed, style, enableFx) }.getOrNull()
+            runCatching { preparePlayer(file, style, enableFx) }.getOrNull()
         } ?: return false
         val (mp, fx) = prepared
         return suspendCancellableCoroutine { cont ->
@@ -372,7 +412,7 @@ object FishTts {
                 cleanup()
             }
             try {
-                mp.start()
+                startWithSpeed(mp, clientSpeed)
             } catch (e: Exception) {
                 cleanup()
                 if (cont.isActive) cont.resume(false)
@@ -382,11 +422,11 @@ object FishTts {
 
     /** Проигрывание без корутин — для кнопки «Прослушать» на экране настроек. */
     fun playOnce(file: File, clientSpeed: Float = 1f, onDone: () -> Unit = {}): MediaPlayer? = try {
-        val (mp, fx) = preparePlayer(file, clientSpeed, SpeechStyle.NORMAL, enableFx = false)
+        val (mp, fx) = preparePlayer(file, SpeechStyle.NORMAL, enableFx = false)
         mp.apply {
             setOnCompletionListener { fx.release(); runCatching { it.release() }; onDone() }
             setOnErrorListener { m, _, _ -> fx.release(); runCatching { m.release() }; onDone(); true }
-            start()
+            startWithSpeed(this, clientSpeed)
         }
     } catch (e: Exception) {
         onDone()
