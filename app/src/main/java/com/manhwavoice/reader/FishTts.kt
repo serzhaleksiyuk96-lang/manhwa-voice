@@ -225,7 +225,7 @@ object FishTts {
         for (attempt in 0 until maxAttempts) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             try {
-                doRequest(key, activeModel, voice, apiRate, text, outFile, connRef)
+                doRequest(key, activeModel, voice, apiRate, text, outFile, allowFallback, connRef)
                 return activeModel
             } catch (e: FishError) {
                 lastError = e
@@ -282,6 +282,7 @@ object FishTts {
         apiRate: Float,
         text: String,
         outFile: File,
+        allowFallback: Boolean,
         connRef: AtomicReference<HttpURLConnection?>?
     ) {
         val body = buildRequestBody(text, modelId, voice, apiRate)
@@ -292,9 +293,14 @@ object FishTts {
         try {
             conn.requestMethod = "POST"
             conn.doOutput = true
-            // Для бесплатной s3-pro-free короткий таймаут: если очередь висит >8 с — сразу переключаемся на s2.1
+            // В чтении на s3-pro-free короткий таймаут 8 с (при очереди быстро перейдём на s2.1),
+            // а в явной кнопке «▶ Тест» даём 15 с, чтобы увидеть реальный ответ сервера
             conn.connectTimeout = if (free) 7000 else 10000
-            conn.readTimeout = if (modelId == MODEL_S3_FREE) 8000 else if (free) 15000 else 25000
+            conn.readTimeout = when {
+                modelId == MODEL_S3_FREE && allowFallback -> 8000
+                free -> 15000
+                else -> 25000
+            }
             conn.setRequestProperty("Authorization", "Bearer $key")
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("model", modelId)

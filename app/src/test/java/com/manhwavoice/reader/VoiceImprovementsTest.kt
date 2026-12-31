@@ -141,12 +141,16 @@ class VoiceImprovementsTest {
 
     @Test
     fun bubbleShapeAndStyleClassification() {
-        // 1) Прямоугольник
+        // 1) Прямоугольник (одиночный и две соприкасающиеся рамки рассказчика «ступенькой»)
         val bh = 40
         val bw = 100
         val rectMin = IntArray(bh) { 10 }
         val rectMax = IntArray(bh) { 109 }
         assertEquals(BubbleShape.RECT, BubbleFinder.classifyShape(bw, bh, 0.96, rectMin, rectMax))
+
+        val steppedMin = IntArray(bh) { r -> if (r < 22) 10 else 35 }
+        val steppedMax = IntArray(bh) { r -> if (r < 18) 75 else 109 }
+        assertEquals(BubbleShape.RECT, BubbleFinder.classifyShape(bw, bh, 0.72, steppedMin, steppedMax))
 
         // 2) Гладкий овал
         val ovalMin = IntArray(bh) { r ->
@@ -166,13 +170,28 @@ class VoiceImprovementsTest {
         val spikyMax = IntArray(bh) { r -> 100 - (if (r % 4 < 2) 0 else 12) }
         assertEquals(BubbleShape.SPIKY, BubbleFinder.classifyShape(bw, bh, 0.62, spikyMin, spikyMax))
 
-        // 4) Определение оттенка (синее окно Системы, красный крик, тёплая плашка)
+        // 4) Определение оттенка (синее окно Системы, красный крик, белый овал на тёплом фоне НЕ должен стать WARM)
         val w = 100; val h = 100
         val blueImg = IntArray(w * h) { 0xFF1E50B8.toInt() }
         assertEquals(BubbleTint.BLUE, StyleDetector.detectTint(blueImg, w, h, Box(10, 10, 90, 90), inverse = true, bubble = null))
 
         val redImg = IntArray(w * h) { 0xFFD82828.toInt() }
         assertEquals(BubbleTint.RED, StyleDetector.detectTint(redImg, w, h, Box(10, 10, 90, 90), inverse = false, bubble = null))
+
+        val warmBgWhiteOval = IntArray(w * h) { 0xFFF2D69B.toInt() }
+        val rMin = IntArray(80) { 50 }; val rMax = IntArray(80) { 50 }
+        val cMin = IntArray(80) { 50 }; val cMax = IntArray(80) { 50 }
+        for (y in 10 until 90) for (x in 10 until 90) {
+            val dx = (x - 50) / 38.0; val dy = (y - 50) / 38.0
+            if (dx * dx + dy * dy <= 1.0) {
+                warmBgWhiteOval[y * w + x] = 0xFFFFFFFF.toInt()
+                val ry = y - 10; val cx = x - 10
+                if (x < rMin[ry]) rMin[ry] = x; if (x > rMax[ry]) rMax[ry] = x
+                if (y < cMin[cx]) cMin[cx] = y; if (y > cMax[cx]) cMax[cx] = y
+            }
+        }
+        val whiteOval = Bubble(Box(10, 10, 90, 90), 1, 10, 10, rMin, rMax, cMin, cMax, BubbleShape.OVAL)
+        assertEquals(BubbleTint.NEUTRAL, StyleDetector.detectTint(warmBgWhiteOval, w, h, whiteOval.box, inverse = false, bubble = whiteOval))
 
         // 5) Классификация стилей речи
         // Обычный капс в манхве без крика — остаётся NORMAL!

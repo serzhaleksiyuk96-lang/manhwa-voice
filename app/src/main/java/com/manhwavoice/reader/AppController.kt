@@ -423,18 +423,20 @@ class AppController(private val activity: ComponentActivity) {
     var downloadPct by mutableStateOf<Int?>(null)
         private set
     private var checking = false
+    private var lastUpdateCheckAt = 0L
     private var waitingPermissionFor: Updater.Release? = null
 
-    fun checkUpdates() {
+    fun checkUpdates(silent: Boolean = false) {
         if (checking || downloadPct != null) return
         checking = true
-        updateStatus = "Проверяю обновления…"
+        lastUpdateCheckAt = android.os.SystemClock.elapsedRealtime()
+        if (!silent) updateStatus = "Проверяю обновления…"
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { Updater.fetchLatest() }.getOrNull() }
             checking = false
             val current = Updater.currentVersion(activity)
             when {
-                r == null -> updateStatus = "Не удалось проверить (нет интернета?)"
+                r == null -> if (!silent) updateStatus = "Не удалось проверить (нет интернета?)"
                 r.versionCode > current -> {
                     updateStatus = "Доступна версия 1.${r.versionCode}"
                     offeredUpdate = r
@@ -481,6 +483,11 @@ class AppController(private val activity: ComponentActivity) {
                 waitingPermissionFor = null
                 startUpdate(r)
             }
+        }
+        if (offeredUpdate == null && downloadPct == null &&
+            android.os.SystemClock.elapsedRealtime() - lastUpdateCheckAt > 60_000L
+        ) {
+            checkUpdates(silent = true)
         }
     }
 

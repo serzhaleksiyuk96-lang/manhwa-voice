@@ -173,23 +173,20 @@ object BubbleFinder {
         rowMax: IntArray
     ): BubbleShape {
         if (bw < 6 || bh < 6) return BubbleShape.OVAL
+        val tol = kotlin.math.max(2, (bw * 0.06).toInt())
         // Проверяем ровность боковых границ на средней части (без скруглённых углов)
         val r0 = bh / 5
         val r1 = bh - 1 - bh / 5
-        if (fill >= 0.85 && r1 > r0) {
-            var lMin = Int.MAX_VALUE; var lMax = -1
-            var rMin = Int.MAX_VALUE; var rMax = -1
-            var valid = 0
-            for (r in r0..r1) {
-                if (rowMax[r] < rowMin[r]) continue
-                if (rowMin[r] < lMin) lMin = rowMin[r]
-                if (rowMin[r] > lMax) lMax = rowMin[r]
-                if (rowMax[r] < rMin) rMin = rowMax[r]
-                if (rowMax[r] > rMax) rMax = rowMax[r]
-                valid++
-            }
-            val tol = kotlin.math.max(2, (bw * 0.06).toInt())
-            if (valid >= 3 && (lMax - lMin) <= tol && (rMax - rMin) <= tol) {
+        if (fill >= 0.85 && isFlatBand(rowMin, rowMax, r0, r1, tol, kotlin.math.max(4, bw / 2))) {
+            return BubbleShape.RECT
+        }
+        // Две соприкасающиеся прямоугольные рамки рассказчика «ступенькой»: верхняя и нижняя
+        // полосы обе имеют идеально прямые вертикальные бока (у овала края сужаются к вершинам)
+        if (fill >= 0.56 && bh >= 16) {
+            val minBandW = kotlin.math.max(4, (bw * 0.30).toInt())
+            if (isFlatBand(rowMin, rowMax, bh * 8 / 100, bh * 28 / 100, tol, minBandW) &&
+                isFlatBand(rowMin, rowMax, bh * 72 / 100, bh * 92 / 100, tol, minBandW)
+            ) {
                 return BubbleShape.RECT
             }
         }
@@ -199,6 +196,29 @@ object BubbleFinder {
             if (spikes >= 7) return BubbleShape.SPIKY
         }
         return BubbleShape.OVAL
+    }
+
+    private fun isFlatBand(
+        rowMin: IntArray,
+        rowMax: IntArray,
+        r0: Int,
+        r1: Int,
+        tol: Int,
+        minWidth: Int
+    ): Boolean {
+        if (r1 <= r0) return false
+        var lMin = Int.MAX_VALUE; var lMax = -1
+        var rMin = Int.MAX_VALUE; var rMax = -1
+        var valid = 0
+        for (r in r0..r1) {
+            if (rowMax[r] < rowMin[r]) continue
+            if (rowMin[r] < lMin) lMin = rowMin[r]
+            if (rowMin[r] > lMax) lMax = rowMin[r]
+            if (rowMax[r] < rMin) rMin = rowMax[r]
+            if (rowMax[r] > rMax) rMax = rowMax[r]
+            valid++
+        }
+        return valid >= 3 && (lMax - lMin) <= tol && (rMax - rMin) <= tol && (rMin - lMax) >= minWidth
     }
 
     private fun countSpikes(edge: IntArray, len: Int): Int {

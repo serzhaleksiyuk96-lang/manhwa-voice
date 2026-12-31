@@ -47,7 +47,9 @@ object StyleDetector {
         if (argb == null || w <= 0 || h <= 0 || argb.size < w * h) {
             return if (inverse) BubbleTint.DARK else BubbleTint.NEUTRAL
         }
-        val pad = 4
+        // Для пузыря берём пиксели строго внутри его формы, чтобы фон рисунка по углам
+        // прямоугольной рамки вокруг овала не окрашивал белый диалог в цвет рассказчика
+        val pad = if (bubble != null) 0 else 4
         val x0 = max(0, box.left - pad)
         val y0 = max(0, box.top - pad)
         val x1 = min(w, box.right + pad)
@@ -65,6 +67,10 @@ object StyleDetector {
             val row = y * w
             var x = x0
             while (x < x1) {
+                if (bubble != null && !bubble.inside(x, y)) {
+                    x += stepX
+                    continue
+                }
                 val p = argb[row + x]
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
@@ -91,10 +97,11 @@ object StyleDetector {
         }
         if (total < 8) return if (inverse) BubbleTint.DARK else BubbleTint.NEUTRAL
         val threshold = max(3, (total * 0.16f).toInt())
+        val warmThreshold = max(4, (total * 0.35f).toInt())
         return when {
             blue >= threshold && blue >= red && blue >= warm -> BubbleTint.BLUE
             red >= threshold && red > blue && red >= warm -> BubbleTint.RED
-            !inverse && warm >= threshold && bubble != null -> BubbleTint.WARM
+            !inverse && warm >= warmThreshold && bubble != null -> BubbleTint.WARM
             inverse -> BubbleTint.DARK
             else -> BubbleTint.NEUTRAL
         }
