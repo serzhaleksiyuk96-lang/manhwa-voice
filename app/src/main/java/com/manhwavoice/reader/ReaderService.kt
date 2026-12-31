@@ -465,10 +465,8 @@ class ReaderService : AccessibilityService() {
                 highlightFor(u)
                 if (file != null) {
                     val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs), FishTts.isFreeModel(prefs))
-                    if (!FishTts.play(file, clientSpeed, u.style, Prefs.audioFx(prefs))) {
-                        speak(u.systemSay, u.style) { highlightFor(u) }
-                    }
-                } else {
+                    FishTts.play(file, clientSpeed, u.style)
+                } else if (Prefs.fishFallbackSystem(prefs)) {
                     speak(u.systemSay, u.style) { highlightFor(u) }
                 }
                 finished(u)
@@ -485,10 +483,11 @@ class ReaderService : AccessibilityService() {
     } catch (e: Exception) {
         Log.w(TAG, "Fish Audio failed: ${e.message}")
         val now = SystemClock.uptimeMillis()
-        if (now - lastFishErrorAt > 60_000) {
+        if (now - lastFishErrorAt > 15_000) {
             lastFishErrorAt = now
             val msg = if (e is FishTts.FishError) e.message else "нет связи с Fish Audio"
-            scope.launch { toast("Fish Audio: $msg. Читаю обычным голосом.") }
+            val suffix = if (Prefs.fishFallbackSystem(prefs)) ". Читаю голосом телефона." else ""
+            scope.launch { toast("Fish Audio: $msg$suffix") }
         }
         null
     }
@@ -774,10 +773,14 @@ class ReaderService : AccessibilityService() {
             toast("Не удалось загрузить модель распознавания текста")
             return@coroutineScope
         }
-        ensureEngine()
-        if (!ttsReady.await()) {
-            toast("Нет русского голоса. Откройте приложение → раздел «Голос»")
-            return@coroutineScope
+        if (!FishTts.enabled(prefs)) {
+            ensureEngine()
+            if (!ttsReady.await()) {
+                toast("Нет русского голоса. Откройте приложение → раздел «Голос»")
+                return@coroutineScope
+            }
+        } else if (Prefs.fishFallbackSystem(prefs)) {
+            ensureEngine()
         }
         val speaker = Speaker(this)
         activeSpeaker = speaker

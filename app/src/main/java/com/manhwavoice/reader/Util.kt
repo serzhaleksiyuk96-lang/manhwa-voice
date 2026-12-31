@@ -53,8 +53,8 @@ object Prefs {
     fun restoreYo(p: SharedPreferences) = p.getBoolean(KEY_YO, true)
     /** Живые эмоции: теги в Fish Audio и динамическая интонация в системном голосе */
     fun emotions(p: SharedPreferences) = p.getBoolean(KEY_EMOTIONS, true)
-    /** Аудио-эффекты: эхо для мыслей, фильтр Системы, акцент на крике */
-    fun audioFx(p: SharedPreferences) = p.getBoolean(KEY_AUDIO_FX, true)
+    /** При ошибке Fish Audio (нет сети) читать системным голосом телефона (по умолчанию выкл., чтобы не влезал робот) */
+    fun fishFallbackSystem(p: SharedPreferences) = p.getBoolean(KEY_FISH_FALLBACK_SYSTEM, false)
     /** Склеивать разорванные на два пузыря предложения в одну реплику */
     fun mergeBubbles(p: SharedPreferences) = p.getBoolean(KEY_MERGE_BUBBLES, true)
     /** Подсвечивать текущий озвучиваемый пузырь поверх страницы */
@@ -90,7 +90,7 @@ object Prefs {
     const val KEY_PAUSE_BETWEEN = "pause_between"
     const val KEY_YO = "restore_yo"
     const val KEY_EMOTIONS = "voice_emotions"
-    const val KEY_AUDIO_FX = "audio_fx"
+    const val KEY_FISH_FALLBACK_SYSTEM = "fish_fallback_system"
     const val KEY_MERGE_BUBBLES = "merge_bubbles"
     const val KEY_HIGHLIGHT = "highlight_bubble"
     const val KEY_PRON_DICT = "pron_dict"

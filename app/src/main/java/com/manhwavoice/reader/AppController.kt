@@ -271,7 +271,10 @@ class AppController(private val activity: ComponentActivity) {
             toast("В буфере нет ключа. Скопируйте ключ целиком и нажмите ещё раз.")
             return
         }
-        prefs.edit().putString(Prefs.KEY_FISH_KEY, key).apply()
+        prefs.edit()
+            .putString(Prefs.KEY_FISH_KEY, key)
+            .putString(Prefs.KEY_ENGINE, FishTts.ENGINE_ID)
+            .apply()
         fishStatus = null
         touch()
         toast("Ключ сохранён")

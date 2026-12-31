@@ -67,7 +67,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun VoiceScreen(c: AppController, onBack: () -> Unit) {
-    var tab by rememberSaveable { mutableIntStateOf(if (c.isFish) 1 else 0) }
+    var tab by rememberSaveable { mutableIntStateOf(if (c.isFish || c.fishKey.isNotEmpty() || c.systemVoicePref == null) 0 else 1) }
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -80,9 +80,9 @@ fun VoiceScreen(c: AppController, onBack: () -> Unit) {
             Spacer(Modifier.width(6.dp))
             Text("Выбор голоса", color = Palette.TextMain, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
         }
-        Segmented(listOf("📱 Голос телефона", "🐟 Fish Audio"), tab) { c.stopAudio(); tab = it }
+        Segmented(listOf("🐟 Fish Audio", "📱 Голос телефона"), tab) { c.stopAudio(); tab = it }
         Spacer(Modifier.height(12.dp))
-        if (tab == 0) SystemVoicesTab(c) else FishTab(c)
+        if (tab == 0) FishTab(c) else SystemVoicesTab(c)
     }
 }
 
@@ -310,7 +310,7 @@ private fun FishTab(c: AppController) {
         item { Box(Modifier.padding(horizontal = 16.dp)) { FishSwitchCard(c) } }
         item { Box(Modifier.padding(horizontal = 16.dp)) { KeyCard(c) } }
         if (key.isNotEmpty()) {
-            item { Box(Modifier.padding(horizontal = 16.dp)) { CurrentFishVoice(c, pickingNarrator) } }
+            item { Box(Modifier.padding(horizontal = 16.dp)) { CurrentFishVoice(c, pickingNarrator) { pickingNarrator = it } } }
             item { Box(Modifier.padding(horizontal = 16.dp)) { FishExpressivenessCard(c) } }
             item {
                 Column(Modifier.padding(horizontal = 16.dp)) {
@@ -391,8 +391,8 @@ private fun FishSwitchCard(c: AppController) {
                 Text("✓", color = Palette.Green, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Читает голос Fish Audio", color = Palette.TextMain, fontWeight = FontWeight.SemiBold)
-                    Text("Нужен интернет. Без связи — голос телефона.", color = Palette.TextDim, fontSize = 12.sp)
+                    Text("Fish Audio — основной движок", color = Palette.TextMain, fontWeight = FontWeight.SemiBold)
+                    Text("И диалоги, и рассказчик читаются голосами Fish Audio.", color = Palette.TextDim, fontSize = 12.sp)
                 }
                 Text(
                     "Выключить", color = Palette.TextDim, fontSize = 13.sp,
@@ -484,7 +484,7 @@ private fun KeyCard(c: AppController) {
 
 @Composable
 private fun FishExpressivenessCard(c: AppController) {
-    SectionCard("Актёрская игра и эффекты", "🎭") {
+    SectionCard("Настройки Fish Audio", "🎭") {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Живые эмоции (теги)", color = Palette.TextMain, fontSize = 15.sp)
@@ -503,16 +503,16 @@ private fun FishExpressivenessCard(c: AppController) {
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Аудио-эффекты", color = Palette.TextMain, fontSize = 15.sp)
+                Text("Без сети — голос телефона", color = Palette.TextMain, fontSize = 15.sp)
                 Text(
-                    "Лёгкое эхо для мыслей, системный фильтр для окон […], акцент громкости на крике и тише для шёпота",
+                    "Если выключено, системный голос робота никогда не включается вместо Fish Audio",
                     color = Palette.TextDim, fontSize = 12.sp
                 )
             }
             Spacer(Modifier.width(10.dp))
             Switch(
-                checked = c.bool(Prefs.KEY_AUDIO_FX, true),
-                onCheckedChange = { c.setBool(Prefs.KEY_AUDIO_FX, it) },
+                checked = c.bool(Prefs.KEY_FISH_FALLBACK_SYSTEM, false),
+                onCheckedChange = { c.setBool(Prefs.KEY_FISH_FALLBACK_SYSTEM, it) },
                 colors = SwitchDefaults.colors(checkedTrackColor = Palette.Violet, checkedThumbColor = Color.White)
             )
         }
@@ -529,43 +529,57 @@ private fun mask(k: String): String =
     if (k.length <= 12) "••••••" else k.take(8) + "••••••" + k.takeLast(4)
 
 @Composable
-private fun CurrentFishVoice(c: AppController, pickingNarrator: Boolean) {
+private fun CurrentFishVoice(c: AppController, pickingNarrator: Boolean, onPickRole: (Boolean) -> Unit) {
     val recents = c.recents()
-    SectionCard("Выбранные голоса", "🎧") {
+    SectionCard("Голоса Fish Audio", "🎧") {
         val title = c.prefs.getString(Prefs.KEY_FISH_VOICE_TITLE, null).also { c.tick }
         val id = c.fishVoiceId
-        Text("💬 Основной (диалоги)", color = Palette.TextDim, fontSize = 12.sp)
-        Spacer(Modifier.height(6.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (!pickingNarrator) Palette.SurfaceHigh else Color.Transparent)
+                .clickable { onPickRole(false) }
+                .padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             VoiceAvatar(c.prefs.getString(Prefs.KEY_FISH_VOICE_COVER, null), title ?: "Fish", 48.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
+                Text("💬 Основной (диалоги)", color = Palette.VioletLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 Text(title ?: if (id.isBlank()) "Голос по умолчанию" else "Свой голос", color = Palette.TextMain, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (id.isBlank()) "выберите голос в каталоге ниже" else id.take(12) + "…", color = Palette.TextDim, fontSize = 12.sp)
             }
             PlayCircle(c.playingId == "__current__", { c.previewCurrent() }, size = 40.dp)
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         val narId = c.fishNarratorVoiceId
         val narTitle = c.fishNarratorTitle
-        Text("📖 Рассказчик и мысли", color = Palette.TextDim, fontSize = 12.sp)
-        Spacer(Modifier.height(6.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            VoiceAvatar(c.fishNarratorCover, narTitle ?: "📖", 42.dp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (pickingNarrator) Palette.SurfaceHigh else Color.Transparent)
+                .clickable { onPickRole(true) }
+                .padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            VoiceAvatar(c.fishNarratorCover, narTitle ?: "📖", 44.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
+                Text("📖 Рассказчик и мысли", color = Palette.Amber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 Text(
                     narTitle ?: if (narId.isBlank()) "Как основной" else "Второй голос",
                     color = Palette.TextMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    if (narId.isBlank()) "переключите вкладку «Рассказчик» ниже, чтобы задать отдельный" else "прямоугольные рамки и мысли",
+                    if (narId.isBlank()) "нажмите сюда и выберите голос в каталоге" else "прямоугольные рамки и мысли",
                     color = Palette.TextDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
             if (narId.isNotBlank()) {
                 PlayCircle(c.playingId == "__narrator__", { c.previewFishNarrator() }, size = 36.dp)
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
                     "✕",
                     color = Palette.TextDim, fontSize = 16.sp,

@@ -4,9 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.MediaPlayer
-import android.media.audiofx.Equalizer
-import android.media.audiofx.LoudnessEnhancer
-import android.media.audiofx.PresetReverb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -359,76 +356,8 @@ object FishTts {
         return sb.toString().take(32)
     }
 
-    private class FxBundle(
-        val reverb: PresetReverb? = null,
-        val eq: Equalizer? = null,
-        val loud: LoudnessEnhancer? = null
-    ) {
-        fun release() {
-            runCatching { reverb?.release() }
-            runCatching { eq?.release() }
-            runCatching { loud?.release() }
-        }
-    }
-
-    private fun attachEffects(mp: MediaPlayer, style: SpeechStyle, enableFx: Boolean): FxBundle {
-        if (!enableFx) return FxBundle()
-        val session = mp.audioSessionId
-        return when (style) {
-            SpeechStyle.THOUGHT -> {
-                // Лёгкое эхо «мысли в голове»
-                val rev = runCatching {
-                    PresetReverb(0, session).apply {
-                        preset = PresetReverb.PRESET_SMALLROOM
-                        enabled = true
-                        mp.attachAuxEffect(id)
-                        mp.setAuxEffectSendLevel(0.45f)
-                    }
-                }.getOrNull()
-                mp.setVolume(0.92f, 0.92f)
-                FxBundle(reverb = rev)
-            }
-            SpeechStyle.SYSTEM -> {
-                // Лёгкий полосовой «системный» фильтр: прибираем низы и самый верх, выделяем середину
-                val eq = runCatching {
-                    Equalizer(0, session).apply {
-                        val range = bandLevelRange
-                        val lo = range[0].toInt()
-                        val hi = range[1].toInt()
-                        for (b in 0 until numberOfBands.toInt()) {
-                            val freqHz = getCenterFreq(b.toShort()) / 1000
-                            val target = when {
-                                freqHz < 300 -> (lo * 0.65f).toInt()
-                                freqHz in 900..3200 -> (hi * 0.35f).toInt()
-                                freqHz > 6000 -> (lo * 0.35f).toInt()
-                                else -> 0
-                            }
-                            setBandLevel(b.toShort(), target.coerceIn(lo, hi).toShort())
-                        }
-                        enabled = true
-                    }
-                }.getOrNull()
-                FxBundle(eq = eq)
-            }
-            SpeechStyle.SHOUT -> {
-                val loud = runCatching {
-                    LoudnessEnhancer(session).apply {
-                        setTargetGain(250) // +2.5 дБ
-                        enabled = true
-                    }
-                }.getOrNull()
-                FxBundle(loud = loud)
-            }
-            SpeechStyle.WHISPER -> {
-                mp.setVolume(0.76f, 0.76f)
-                FxBundle()
-            }
-            else -> FxBundle()
-        }
-    }
-
-    private fun preparePlayer(file: File, style: SpeechStyle, enableFx: Boolean): Pair<MediaPlayer, FxBundle> {
-        val mp = MediaPlayer().apply {
+    private fun preparePlayer(file: File, style: SpeechStyle): MediaPlayer =
+        MediaPlayer().apply {
             setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -437,10 +366,8 @@ object FishTts {
             )
             setDataSource(file.absolutePath)
             prepare()
+            if (style == SpeechStyle.WHISPER) setVolume(0.82f, 0.82f)
         }
-        val fx = attachEffects(mp, style, enableFx)
-        return mp to fx
-    }
 
     private fun startWithSpeed(mp: MediaPlayer, clientSpeed: Float) {
         // Сначала start(), затем playbackParams: установка speed до listeners на ряде Android-устройств
@@ -453,40 +380,42 @@ object FishTts {
 
     /**
      * Проигрывает файл и ждёт окончания. Подготовка кодека — в Dispatchers.IO,
-     * чтобы не тормозить главный поток. При отмене (пауза) сразу замолкает.
+     * чтобы не тормозить главный поток. При сбое ускорения повторяет чистое проигрывание на 1.0×.
+     * При отмене (пауза) сразу замолкает.
      */
     suspend fun play(
         file: File,
         clientSpeed: Float = 1f,
-        style: SpeechStyle = SpeechStyle.NORMAL,
-        enableFx: Boolean = true
+        style: SpeechStyle = SpeechStyle.NORMAL
     ): Boolean {
-        val prepared = withContext(Dispatchers.IO) {
-            runCatching { preparePlayer(file, style, enableFx) }.getOrNull()
+        if (playInternal(file, clientSpeed, style)) return true
+        // Если на конкретном устройстве MediaPlayer дал сбой при смене speed — пробуем чисто на 1.0×
+        if (abs(clientSpeed - 1f) > 0.02f) return playInternal(file, 1f, style)
+        return false
+    }
+
+    private suspend fun playInternal(file: File, clientSpeed: Float, style: SpeechStyle): Boolean {
+        val mp = withContext(Dispatchers.IO) {
+            runCatching { preparePlayer(file, style) }.getOrNull()
         } ?: return false
-        val (mp, fx) = prepared
         return suspendCancellableCoroutine { cont ->
-            fun cleanup() {
-                fx.release()
-                runCatching { mp.release() }
-            }
             mp.setOnCompletionListener {
-                cleanup()
+                runCatching { mp.release() }
                 if (cont.isActive) cont.resume(true)
             }
             mp.setOnErrorListener { _, _, _ ->
-                cleanup()
+                runCatching { mp.release() }
                 if (cont.isActive) cont.resume(false)
                 true
             }
             cont.invokeOnCancellation {
                 runCatching { mp.stop() }
-                cleanup()
+                runCatching { mp.release() }
             }
             try {
                 startWithSpeed(mp, clientSpeed)
             } catch (e: Exception) {
-                cleanup()
+                runCatching { mp.release() }
                 if (cont.isActive) cont.resume(false)
             }
         }
@@ -494,10 +423,9 @@ object FishTts {
 
     /** Проигрывание без корутин — для кнопки «Прослушать» на экране настроек. */
     fun playOnce(file: File, clientSpeed: Float = 1f, onDone: () -> Unit = {}): MediaPlayer? = try {
-        val (mp, fx) = preparePlayer(file, SpeechStyle.NORMAL, enableFx = false)
-        mp.apply {
-            setOnCompletionListener { fx.release(); runCatching { it.release() }; onDone() }
-            setOnErrorListener { m, _, _ -> fx.release(); runCatching { m.release() }; onDone(); true }
+        preparePlayer(file, SpeechStyle.NORMAL).apply {
+            setOnCompletionListener { runCatching { it.release() }; onDone() }
+            setOnErrorListener { m, _, _ -> runCatching { m.release() }; onDone(); true }
             startWithSpeed(this, clientSpeed)
         }
     } catch (e: Exception) {
