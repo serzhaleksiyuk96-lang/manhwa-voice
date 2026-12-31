@@ -44,8 +44,10 @@ class AppController(private val activity: ComponentActivity) {
 
     fun int(key: String, def: Int): Int { tick; return prefs.getInt(key, def) }
     fun bool(key: String, def: Boolean): Boolean { tick; return prefs.getBoolean(key, def) }
+    fun str(key: String, def: String = ""): String { tick; return prefs.getString(key, def).orEmpty() }
     fun setBool(key: String, v: Boolean) { prefs.edit().putBoolean(key, v).apply(); touch() }
     fun setInt(key: String, v: Int) { prefs.edit().putInt(key, v).apply(); touch() }
+    fun setStr(key: String, v: String) { prefs.edit().putString(key, v).apply(); touch() }
 
     // ---------------- Служба спецвозможностей ----------------
 
@@ -99,6 +101,7 @@ class AppController(private val activity: ComponentActivity) {
     val isFish: Boolean get() { tick; return FishTts.enabled(prefs) }
     val systemEnginePref: String? get() { tick; return Voices.enginePref(prefs) }
     val systemVoicePref: String? get() { tick; return prefs.getString(Prefs.KEY_VOICE, null) }
+    val systemNarratorVoicePref: String? get() { tick; return prefs.getString(Prefs.KEY_NARRATOR_VOICE, null) }
 
     fun engineLabel(pkg: String?): String {
         val e = engines
@@ -107,7 +110,7 @@ class AppController(private val activity: ComponentActivity) {
     }
 
     fun chooseSystemEngine(pkg: String?) {
-        val e = prefs.edit().remove(Prefs.KEY_VOICE)
+        val e = prefs.edit().remove(Prefs.KEY_VOICE).remove(Prefs.KEY_NARRATOR_VOICE)
         if (pkg == null) e.remove(Prefs.KEY_ENGINE) else e.putString(Prefs.KEY_ENGINE, pkg)
         e.apply()
         initTts()
@@ -124,6 +127,14 @@ class AppController(private val activity: ComponentActivity) {
         previewSystem()
     }
 
+    fun chooseSystemNarratorVoice(name: String?) {
+        val e = prefs.edit()
+        if (name == null) e.remove(Prefs.KEY_NARRATOR_VOICE) else e.putString(Prefs.KEY_NARRATOR_VOICE, name)
+        e.apply()
+        touch()
+        previewSystem(SpeechStyle.NARRATOR)
+    }
+
     fun useFish(on: Boolean) {
         val e = prefs.edit()
         if (on) e.putString(Prefs.KEY_ENGINE, FishTts.ENGINE_ID) else e.remove(Prefs.KEY_ENGINE)
@@ -132,23 +143,29 @@ class AppController(private val activity: ComponentActivity) {
         touch()
     }
 
-    fun previewSystem() {
+    fun previewSystem(style: SpeechStyle = SpeechStyle.NORMAL) {
         stopAudio()
         val t = tts
         if (t == null || !ttsOk) {
             toast("Синтез речи ещё загружается или не установлен русский голос")
             return
         }
-        Voices.apply(t, prefs)
-        t.speak(SAMPLE, TextToSpeech.QUEUE_FLUSH, null, "preview")
+        Voices.apply(t, prefs, style)
+        val text = if (style == SpeechStyle.NARRATOR) SAMPLE_NARRATOR else SAMPLE
+        t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "preview")
     }
 
     /** Прослушать тем голосом, которым сейчас идёт чтение. */
     fun previewCurrent() {
         if (FishTts.enabled(prefs)) {
             val id = prefs.getString(Prefs.KEY_FISH_VOICE, null)
-            if (playingId == CURRENT) stopAudio() else synthPreview(CURRENT, id)
+            if (playingId == CURRENT) stopAudio() else synthPreview(CURRENT, id, SAMPLE_SHORT)
         } else previewSystem()
+    }
+
+    fun previewFishNarrator() {
+        val id = fishNarratorVoiceId.ifBlank { null }
+        if (playingId == NARRATOR) stopAudio() else synthPreview(NARRATOR, id, SAMPLE_NARRATOR, SpeechStyle.NARRATOR)
     }
 
     fun currentVoiceTitle(): String {
@@ -164,8 +181,13 @@ class AppController(private val activity: ComponentActivity) {
 
     fun currentVoiceSubtitle(): String {
         tick
-        return if (FishTts.enabled(prefs)) "Fish Audio · " + (if (fishFree) "бесплатная модель" else "платная модель")
-        else engineLabel(Voices.enginePref(prefs))
+        return if (FishTts.enabled(prefs)) {
+            val nar = if (fishNarratorVoiceId.isNotBlank()) " · 2 голоса" else ""
+            "Fish Audio · ${fishModel.label}$nar"
+        } else {
+            val nar = if (!systemNarratorVoicePref.isNullOrBlank()) " · 2 голоса" else ""
+            engineLabel(Voices.enginePref(prefs)) + nar
+        }
     }
 
     fun currentVoiceCover(): String? {
@@ -182,13 +204,27 @@ class AppController(private val activity: ComponentActivity) {
     // ---------------- Fish Audio ----------------
 
     val fishKey: String get() { tick; return prefs.getString(Prefs.KEY_FISH_KEY, "").orEmpty() }
-    val fishFree: Boolean get() { tick; return prefs.getBoolean(Prefs.KEY_FISH_FREE, true) }
+    val fishModel: FishTts.Model get() { tick; return FishTts.Model.byId(FishTts.model(prefs)) }
     val fishVoiceId: String get() { tick; return FishTts.normalizeVoiceId(prefs.getString(Prefs.KEY_FISH_VOICE, "").orEmpty()) }
+    val fishNarratorVoiceId: String get() { tick; return FishTts.normalizeVoiceId(prefs.getString(Prefs.KEY_FISH_NARRATOR_VOICE, "").orEmpty()) }
+    val fishNarratorTitle: String? get() { tick; return prefs.getString(Prefs.KEY_FISH_NARRATOR_TITLE, null) }
+    val fishNarratorCover: String? get() { tick; return prefs.getString(Prefs.KEY_FISH_NARRATOR_COVER, null) }
 
     var fishStatus by mutableStateOf<String?>(null)
         private set
 
-    fun setFishFree(on: Boolean) { prefs.edit().putBoolean(Prefs.KEY_FISH_FREE, on).apply(); touch() }
+    fun setFishModel(m: FishTts.Model) {
+        prefs.edit()
+            .putString(Prefs.KEY_FISH_MODEL, m.id)
+            .putBoolean(Prefs.KEY_FISH_FREE, m.free)
+            .apply()
+        touch()
+    }
+
+    fun clearFishCache() {
+        FishTts.clearCache(activity)
+        toast("Кэш озвучки очищен")
+    }
 
     /** Вставить ключ из буфера обмена. */
     fun pasteKey() {
@@ -229,7 +265,20 @@ class AppController(private val activity: ComponentActivity) {
         FishCatalog.select(prefs, v)
         initTts()
         touch()
-        toast("Голос «${v.title}» выбран")
+        toast("Основной голос: «${v.title}»")
+    }
+
+    fun selectFishNarratorVoice(v: FishVoice) {
+        FishCatalog.selectNarrator(prefs, v)
+        initTts()
+        touch()
+        toast("Голос рассказчика: «${v.title}»")
+    }
+
+    fun clearFishNarratorVoice() {
+        FishCatalog.clearNarrator(prefs)
+        touch()
+        toast("Рассказчик будет читать основным голосом")
     }
 
     fun setFishVoiceManually(raw: String) {
@@ -282,18 +331,36 @@ class AppController(private val activity: ComponentActivity) {
         }
     }
 
-    private fun synthPreview(tag: String, voiceId: String?) {
+    private fun synthPreview(
+        tag: String,
+        voiceId: String?,
+        sample: String = SAMPLE_SHORT,
+        style: SpeechStyle = SpeechStyle.NORMAL
+    ) {
         if (fishKey.isEmpty()) {
             toast("Сначала вставьте API-ключ Fish Audio")
             playingId = null
             return
         }
         playingId = tag
+        val prepared = SpeechText.prepareForTts(
+            sample,
+            style = style,
+            forFish = true,
+            enableYo = Prefs.restoreYo(prefs),
+            enableTags = Prefs.emotions(prefs),
+            userRules = SpeechText.parseDictionary(Prefs.pronDict(prefs))
+        )
         scope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { FishTts.synthesize(activity, prefs, SAMPLE_SHORT, voiceId) } }
+            val r = withContext(Dispatchers.IO) {
+                runCatching { FishTts.synthesize(activity, prefs, prepared, voiceId, style) }
+            }
             r.onSuccess { file ->
-                if (playingId != tag) { file.delete(); return@onSuccess }
-                playUrl(tag, file.absolutePath) { playingId = null }
+                if (playingId != tag) return@onSuccess
+                val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs))
+                player = FishTts.playOnce(file, clientSpeed) {
+                    activity.runOnUiThread { if (playingId == tag) { player = null; playingId = null } }
+                }
             }.onFailure {
                 playingId = null
                 toast("Fish Audio: " + ((it as? FishTts.FishError)?.message ?: "нет связи"))
@@ -387,6 +454,8 @@ class AppController(private val activity: ComponentActivity) {
     companion object {
         const val SAMPLE = "Хотите сказать, я, сильнейший рыцарь севера, сражён этим ничтожным выродком?!"
         const val SAMPLE_SHORT = "Привет! Вот так я буду читать твою манхву."
+        const val SAMPLE_NARRATOR = "В тот день небо потемнело, и древняя башня вновь открыла свои врата."
         private const val CURRENT = "__current__"
+        private const val NARRATOR = "__narrator__"
     }
 }

@@ -51,7 +51,11 @@ class OcrEngine(private val context: Context) {
     /** Уже распознанные надписи (после прокрутки не распознаются заново). */
     val cache = ItemCache()
 
-    /** Загружает модели и словарь (параллельно). */
+    /** Офлайн-ёфикатор (загружается параллельно со словарём при старте). */
+    @Volatile var yoDict: YoDict? = null
+        private set
+
+    /** Загружает модели, словарь и ёфикатор (параллельно). */
     suspend fun ensureReady(): Boolean = coroutineScope {
         val f = (0 until 2).map { k ->
             async(fastDispatchers[k]) {
@@ -64,8 +68,23 @@ class OcrEngine(private val context: Context) {
             best != null
         }
         val lex = async(Dispatchers.Default) { loadLexicon() }
+        val yo = async(Dispatchers.Default) { loadYoDict() }
         lex.await()
+        yo.await()
         f.awaitAll().all { it } && b.await()
+    }
+
+    private fun loadYoDict() {
+        if (yoDict != null) return
+        try {
+            val t0 = System.currentTimeMillis()
+            val input = runCatching { context.assets.open("ru_yo.txt") }.getOrNull()
+                ?: GZIPInputStream(context.assets.open("ru_yo.txt.gz"), 1 shl 16)
+            yoDict = input.bufferedReader().useLines { YoDict.fromSortedLines(it) }
+            Log.d(TAG, "ёфикатор: ${yoDict?.size} слов за ${System.currentTimeMillis() - t0} мс")
+        } catch (e: Exception) {
+            Log.e(TAG, "yo dictionary load failed", e)
+        }
     }
 
     private fun loadLexicon() {
@@ -177,7 +196,7 @@ class OcrEngine(private val context: Context) {
             }
             GraySrc.hiRes(px, sw, sh, 1f / scale)
         } else null
-        return ScreenText.prepare(gray, w, h, regionTop, regionBottom, skipTopCut, skipBottomCut, rtl, source)
+        return ScreenText.prepare(gray, w, h, regionTop, regionBottom, skipTopCut, skipBottomCut, rtl, source, argb)
     }
 
     private fun luma(p: Int) = (((p shr 16) and 0xff) * 30 + ((p shr 8) and 0xff) * 59 + (p and 0xff) * 11) / 100

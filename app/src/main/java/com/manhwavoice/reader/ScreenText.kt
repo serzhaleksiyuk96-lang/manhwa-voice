@@ -28,7 +28,9 @@ class TextItem(
      * Скорее всего это текст (пузырь с буквами, несколько ровных строк). Сомнительное — звуки,
      * куски рисунка — распознаётся во вторую очередь и не задерживает чтение настоящих реплик.
      */
-    val likely: Boolean = true
+    val likely: Boolean = true,
+    /** Преобладающий оттенок фона/рамки надписи (синяя Система, красный крик, тёплая плашка) */
+    val tint: BubbleTint = if (inverse) BubbleTint.DARK else BubbleTint.NEUTRAL
 )
 
 /** Подготовленный снимок экрана. */
@@ -46,7 +48,9 @@ class Prepared(
     /** Верх самой высокой надписи, обрезанной снизу (прочитается после прокрутки), или null */
     val cutTop: Int?,
     /** Откуда брать пиксели для распознавания мелкого текста (по возможности — исходный снимок в полном разрешении) */
-    val src: GraySrc = GraySrc.of(gray, w, h)
+    val src: GraySrc = GraySrc.of(gray, w, h),
+    /** Медианная высота букв на экране — для определения крика (крупнее) и шёпота (мельче) */
+    val medianLetterH: Int = 0
 ) {
     /** Рабочая копия экрана: для текста обычного размера её хватает, и распознаётся она быстрее */
     val lo: GraySrc = GraySrc.of(gray, w, h)
@@ -149,7 +153,8 @@ object ScreenText {
         regionTop: Int, regionBottom: Int,
         skipTopCut: Boolean, skipBottomCut: Boolean,
         rtl: Boolean,
-        src: GraySrc? = null
+        src: GraySrc? = null,
+        argb: IntArray? = null
     ): Prepared {
         val source = src ?: GraySrc.of(gray, w, h)
         val n = w * h
@@ -164,7 +169,7 @@ object ScreenText {
 
         val found = BubbleFinder.find(gray, w, h)
         val text = TextFinder.find(gray, w, h, regionTop, regionBottom)
-        val items = assemble(found.bubbles, text)
+        val items = assemble(found.bubbles, text, argb, w, h)
 
         // Обрезанное краями видимой части не читаем: верх уже прочитан, низ — после прокрутки
         val kept = ArrayList<TextItem>()
@@ -180,11 +185,13 @@ object ScreenText {
             }
             kept += it
         }
-        return Prepared(gray, w, h, regionTop, regionBottom, false, ReadingOrder.sort(kept, gray, w, h, rtl), cutTop, source)
+        val hs = kept.map { it.letterH }.filter { it > 0 }.sorted()
+        val medH = if (hs.isNotEmpty()) hs[hs.size / 2] else 0
+        return Prepared(gray, w, h, regionTop, regionBottom, false, ReadingOrder.sort(kept, gray, w, h, rtl), cutTop, source, medH)
     }
 
     /** Надписи внутри пузыря читаются вместе с ним; пузыри без букв (кусок рисунка) пропускаются. */
-    private fun assemble(bubbles: List<Bubble>, text: TextFinder.Result): List<TextItem> {
+    private fun assemble(bubbles: List<Bubble>, text: TextFinder.Result, argb: IntArray?, w: Int, h: Int): List<TextItem> {
         val items = ArrayList<TextItem>()
         val used = BooleanArray(text.blocks.size)
         for (b in bubbles) {
@@ -201,11 +208,15 @@ object ScreenText {
                 // это разные реплики, каждая читается отдельно
                 val blocks = inside.map { text.blocks[it] }
                 if (columns(blocks) > 1) {
-                    for (bl in blocks) items += TextItem(bl.box, null, bl.letterH, false, bl.parts, likely = true)
+                    for (bl in blocks) {
+                        val tint = StyleDetector.detectTint(argb, w, h, bl.box, false, null)
+                        items += TextItem(bl.box, null, bl.letterH, false, bl.parts, likely = true, tint = tint)
+                    }
                     continue
                 }
                 val hs = inside.flatMap { i -> List(text.blocks[i].letters) { text.blocks[i].letterH } }.sorted()
-                items += TextItem(b.box, b, hs[hs.size / 2], false)
+                val tint = StyleDetector.detectTint(argb, w, h, b.box, false, b)
+                items += TextItem(b.box, b, hs[hs.size / 2], false, tint = tint)
                 continue
             }
             // Буквы есть, но в строки не сложились (редкий шрифт) — всё равно прочитать
@@ -217,13 +228,17 @@ object ScreenText {
             }
             if (letters.size >= 4) {
                 val hs = letters.map { it.height }.sorted()
-                items += TextItem(b.box, b, hs[hs.size / 2], false, likely = false)
+                val tint = StyleDetector.detectTint(argb, w, h, b.box, false, b)
+                items += TextItem(b.box, b, hs[hs.size / 2], false, likely = false, tint = tint)
             }
         }
         for (i in text.blocks.indices) {
             if (used[i]) continue
             val bl = text.blocks[i]
-            if (bl.standalone) items += TextItem(bl.box, null, bl.letterH, bl.inverse, bl.parts, likelyText(bl))
+            if (bl.standalone) {
+                val tint = StyleDetector.detectTint(argb, w, h, bl.box, bl.inverse, null)
+                items += TextItem(bl.box, null, bl.letterH, bl.inverse, bl.parts, likelyText(bl), tint = tint)
+            }
         }
         return items
     }
@@ -319,9 +334,21 @@ object ScreenText {
         return again ?: r.checked.phrase?.takeIf { TextLayout.speechLike(it.text, it.conf) }
     }
 
-    /** Итог для надписи: мусор с рисунка (почти нет настоящих слов) не читаем. */
-    fun finalPhrase(r: ItemRead, ph: Phrase?): Phrase? =
-        ph?.takeIf { TextLayout.speechLike(it.text, it.conf) }
+    /** Итог для надписи: мусор с рисунка не читаем; присваиваем стиль речи по визуалу и тексту. */
+    fun finalPhrase(r: ItemRead, ph: Phrase?, medianLetterH: Int = 0): Phrase? {
+        val ok = ph?.takeIf { TextLayout.speechLike(it.text, it.conf) } ?: return null
+        val it = r.item
+        val style = StyleDetector.classify(
+            text = ok.text,
+            allCaps = ok.allCaps,
+            hasBubble = it.bubble != null,
+            shape = it.bubble?.shape,
+            tint = it.tint,
+            letterH = it.letterH,
+            medianLetterH = medianLetterH
+        )
+        return ok.copy(style = style, letterH = it.letterH)
+    }
 
     /** Всё подряд (для проверок на компьютере): быстрой моделью, сомнительное — точной. */
     /**
@@ -332,7 +359,7 @@ object ScreenText {
         val later = ArrayList<Pair<ItemRead, ItemCache.Sig?>>()
         val out = ArrayList<Phrase>()
         fun second(r: ItemRead, sig: ItemCache.Sig?) {
-            val ph = finalPhrase(r, secondPass(r, best))
+            val ph = finalPhrase(r, secondPass(r, best), p.medianLetterH)
             if (cache != null && sig != null) cache.put(sig, ph)
             if (ph != null) out += ph
         }
@@ -345,7 +372,7 @@ object ScreenText {
                 if (it.likely) second(r, sig) else later += r to sig
                 continue
             }
-            val ph = finalPhrase(r, r.checked.phrase)
+            val ph = finalPhrase(r, r.checked.phrase, p.medianLetterH)
             if (cache != null && sig != null) cache.put(sig, ph)
             if (ph != null) out += ph
         }

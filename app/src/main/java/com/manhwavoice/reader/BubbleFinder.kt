@@ -1,5 +1,8 @@
 package com.manhwavoice.reader
 
+/** Форма речевого пузыря: обычный овал, прямоугольная рамка (рассказчик/система) или зубчатый крик. */
+enum class BubbleShape { OVAL, RECT, SPIKY }
+
 /**
  * Речевой пузырь: светлая область, замкнутая контуром. Хранит форму (по строкам и столбцам),
  * чтобы при распознавании закрасить всё вокруг — контур, хвостик, кусочки рисунка.
@@ -11,7 +14,8 @@ class Bubble(
     private val step: Int,
     private val left: Int, private val top: Int,          // начало рамки в уменьшенном масштабе
     private val rowMin: IntArray, private val rowMax: IntArray,
-    private val colMin: IntArray, private val colMax: IntArray
+    private val colMin: IntArray, private val colMax: IntArray,
+    val shape: BubbleShape = BubbleShape.OVAL
 ) {
     /** Точка (в полном масштабе) внутри пузыря — вместе с буквами, но без контура и рисунка вокруг. */
     fun inside(x: Int, y: Int): Boolean {
@@ -148,9 +152,69 @@ object BubbleFinder {
             val needed = if (area > 0.08 * n) 0.88 else 0.84
             if (lightShare < needed) continue
 
-            found += area to Bubble(fullBox, step, minX, minY, rowMin, rowMax, colMin, colMax)
+            val shape = classifyShape(bw, bh, fill, rowMin, rowMax)
+            found += area to Bubble(fullBox, step, minX, minY, rowMin, rowMax, colMin, colMax, shape)
         }
         val bubbles = found.sortedByDescending { it.first }.take(maxCount).map { it.second }
         return Result(bubbles, cut)
+    }
+
+    /**
+     * Различает форму пузыря по заполнению и гладкости левой/правой границ:
+     *  - RECT: высокий fill и почти прямые вертикальные края (рамка рассказчика / Системы);
+     *  - SPIKY: много резких зубцов по краям и низкий fill (пузырь крика);
+     *  - OVAL: обычный речевой пузырь.
+     */
+    internal fun classifyShape(
+        bw: Int,
+        bh: Int,
+        fill: Double,
+        rowMin: IntArray,
+        rowMax: IntArray
+    ): BubbleShape {
+        if (bw < 6 || bh < 6) return BubbleShape.OVAL
+        // Проверяем ровность боковых границ на средней части (без скруглённых углов)
+        val r0 = bh / 5
+        val r1 = bh - 1 - bh / 5
+        if (fill >= 0.85 && r1 > r0) {
+            var lMin = Int.MAX_VALUE; var lMax = -1
+            var rMin = Int.MAX_VALUE; var rMax = -1
+            var valid = 0
+            for (r in r0..r1) {
+                if (rowMax[r] < rowMin[r]) continue
+                if (rowMin[r] < lMin) lMin = rowMin[r]
+                if (rowMin[r] > lMax) lMax = rowMin[r]
+                if (rowMax[r] < rMin) rMin = rowMax[r]
+                if (rowMax[r] > rMax) rMax = rowMax[r]
+                valid++
+            }
+            val tol = kotlin.math.max(2, (bw * 0.06).toInt())
+            if (valid >= 3 && (lMax - lMin) <= tol && (rMax - rMin) <= tol) {
+                return BubbleShape.RECT
+            }
+        }
+        // Зубчатый контур крика: частые смены направления края амплитудой >= 2 клетки
+        if (fill < 0.74 && bh >= 16) {
+            val spikes = countSpikes(rowMin, bh) + countSpikes(rowMax, bh)
+            if (spikes >= 7) return BubbleShape.SPIKY
+        }
+        return BubbleShape.OVAL
+    }
+
+    private fun countSpikes(edge: IntArray, len: Int): Int {
+        var spikes = 0
+        var dir = 0
+        var anchor = edge[0]
+        for (i in 1 until len) {
+            val v = edge[i]
+            if (v == Int.MAX_VALUE || v < 0) continue
+            val d = v - anchor
+            if (kotlin.math.abs(d) < 2) continue
+            val newDir = if (d > 0) 1 else -1
+            if (dir != 0 && newDir != dir) spikes++
+            dir = newDir
+            anchor = v
+        }
+        return spikes
     }
 }

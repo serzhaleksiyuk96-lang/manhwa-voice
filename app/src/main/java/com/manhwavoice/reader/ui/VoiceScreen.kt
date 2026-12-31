@@ -150,9 +150,56 @@ private fun SystemVoicesTab(c: AppController) {
                 }
             }
         }
+        if (c.ttsOk && c.systemVoices.size >= 2) item {
+            var showNarrator by rememberSaveable { mutableStateOf(!c.systemNarratorVoicePref.isNullOrBlank()) }
+            SectionCard(
+                "Голос рассказчика и мыслей", "🎭",
+                trailing = {
+                    Text(
+                        if (showNarrator) "▲" else "▼",
+                        color = Palette.TextDim,
+                        modifier = Modifier.clickable { showNarrator = !showNarrator }.padding(8.dp)
+                    )
+                }
+            ) {
+                Text(
+                    "Отдельный голос для прямоугольных рамок рассказчика и мыслей на тёмном фоне.",
+                    color = Palette.TextDim, fontSize = 13.sp
+                )
+                AnimatedVisibility(showNarrator) {
+                    Column(Modifier.padding(top = 8.dp)) {
+                        val chosenNar = c.systemNarratorVoicePref
+                        RadioRow("Как основной", "отличается спокойной интонацией", chosenNar == null) { c.chooseSystemNarratorVoice(null) }
+                        c.systemVoices.forEachIndexed { i, v ->
+                            val d = Voices.describe(v, i)
+                            RadioRow(d.substringBefore("\n"), d.substringAfter("\n"), chosenNar == v.name) { c.chooseSystemNarratorVoice(v.name) }
+                        }
+                    }
+                }
+                if (!showNarrator) {
+                    Text(
+                        "Выбрать второй голос",
+                        color = Palette.VioletLight, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                        modifier = Modifier.clickable { showNarrator = true }.padding(top = 6.dp)
+                    )
+                }
+            }
+        }
         item {
             SectionCard("Звучание", "🎚") {
                 ValueSlider("Высота голоса", c.int(Prefs.KEY_PITCH, 100), 50..200, { "$it%" }) { c.setInt(Prefs.KEY_PITCH, it) }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Живая интонация", color = Palette.TextMain, fontSize = 15.sp)
+                        Text("Меняет высоту и темп для крика, шёпота, мыслей и Системы", color = Palette.TextDim, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = c.bool(Prefs.KEY_EMOTIONS, true),
+                        onCheckedChange = { c.setBool(Prefs.KEY_EMOTIONS, it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = Palette.Violet, checkedThumbColor = Color.White)
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
                 GradientButton("▶  Прослушать", { c.previewSystem() }, Modifier.fillMaxWidth(), height = 48.dp)
             }
@@ -165,7 +212,7 @@ private fun SystemVoicesTab(c: AppController) {
         }
         item {
             Text(
-                "Больше русских голосов без интернета — бесплатный движок RHVoice из Google Play.",
+                "Больше живых русских голосов без интернета: бесплатные движки SherpaTTS (нейро-голоса Piper) и RHVoice.",
                 color = Palette.TextDim, fontSize = 12.sp
             )
         }
@@ -222,6 +269,8 @@ private fun FishTab(c: AppController) {
     var query by rememberSaveable { mutableStateOf("") }
     var onlyRu by rememberSaveable { mutableStateOf(true) }
     var sort by rememberSaveable { mutableStateOf(FishCatalog.Sort.SCORE) }
+    // Кому назначается выбранный голос из каталога: false — основной (диалоги), true — рассказчик и мысли
+    var pickingNarrator by rememberSaveable { mutableStateOf(false) }
     val voices = remember { mutableStateListOf<FishVoice>() }
     var page by remember { mutableIntStateOf(0) }
     var hasMore by remember { mutableStateOf(true) }
@@ -261,12 +310,18 @@ private fun FishTab(c: AppController) {
         item { Box(Modifier.padding(horizontal = 16.dp)) { FishSwitchCard(c) } }
         item { Box(Modifier.padding(horizontal = 16.dp)) { KeyCard(c) } }
         if (key.isNotEmpty()) {
-            item { Box(Modifier.padding(horizontal = 16.dp)) { CurrentFishVoice(c) } }
+            item { Box(Modifier.padding(horizontal = 16.dp)) { CurrentFishVoice(c, pickingNarrator) } }
+            item { Box(Modifier.padding(horizontal = 16.dp)) { FishExpressivenessCard(c) } }
             item {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     Spacer(Modifier.height(6.dp))
                     Text("Каталог голосов", color = Palette.TextMain, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                     Text("Голоса с fish.audio — нажмите ▶, чтобы послушать", color = Palette.TextDim, fontSize = 13.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ToggleChip("💬 Основной (диалоги)", !pickingNarrator) { pickingNarrator = false }
+                        ToggleChip("📖 Рассказчик и мысли", pickingNarrator) { pickingNarrator = true }
+                    }
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = query,
@@ -293,14 +348,14 @@ private fun FishTab(c: AppController) {
                     }
                 }
             }
-            val selectedId = c.fishVoiceId
+            val selectedId = if (pickingNarrator) c.fishNarratorVoiceId else c.fishVoiceId
             items(voices, key = { it.id }) { v ->
                 VoiceRow(
                     v = v,
                     selected = c.isFish && v.id == selectedId,
                     playing = c.playingId == v.id,
                     onPlay = { c.playVoice(v) },
-                    onSelect = { c.selectFishVoice(v) }
+                    onSelect = { if (pickingNarrator) c.selectFishNarratorVoice(v) else c.selectFishVoice(v) }
                 )
             }
             item {
@@ -383,18 +438,60 @@ private fun KeyCard(c: AppController) {
                 modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { c.clearKey() }.padding(6.dp)
             )
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text("Бесплатная модель", color = Palette.TextMain, fontSize = 15.sp)
-                Text("Без оплаты, но может работать медленнее", color = Palette.TextDim, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        val curModel = c.fishModel
+        Text("Модель озвучки", color = Palette.TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Text(curModel.subtitle, color = Palette.TextDim, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FishTts.Model.values().forEach { m ->
+                ToggleChip(m.label, curModel == m) { c.setFishModel(m) }
             }
+        }
+        Text("Ключ хранится только на этом телефоне.", color = Palette.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+@Composable
+private fun FishExpressivenessCard(c: AppController) {
+    SectionCard("Актёрская игра и эффекты", "🎭") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Живые эмоции (теги)", color = Palette.TextMain, fontSize = 15.sp)
+                Text(
+                    "Автоматически подставляет [shouting], [whispering], [calm], [nervous] по форме пузыря, размеру шрифта и знакам",
+                    color = Palette.TextDim, fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.width(10.dp))
             Switch(
-                checked = c.fishFree,
-                onCheckedChange = { c.setFishFree(it) },
+                checked = c.bool(Prefs.KEY_EMOTIONS, true),
+                onCheckedChange = { c.setBool(Prefs.KEY_EMOTIONS, it) },
                 colors = SwitchDefaults.colors(checkedTrackColor = Palette.Violet, checkedThumbColor = Color.White)
             )
         }
-        Text("Ключ хранится только на этом телефоне.", color = Palette.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Аудио-эффекты", color = Palette.TextMain, fontSize = 15.sp)
+                Text(
+                    "Лёгкое эхо для мыслей, системный фильтр для окон […], акцент громкости на крике и тише для шёпота",
+                    color = Palette.TextDim, fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Switch(
+                checked = c.bool(Prefs.KEY_AUDIO_FX, true),
+                onCheckedChange = { c.setBool(Prefs.KEY_AUDIO_FX, it) },
+                colors = SwitchDefaults.colors(checkedTrackColor = Palette.Violet, checkedThumbColor = Color.White)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Очистить кэш озвучки",
+            color = Palette.TextDim, fontSize = 13.sp,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { c.clearFishCache() }.padding(vertical = 4.dp)
+        )
     }
 }
 
@@ -402,34 +499,69 @@ private fun mask(k: String): String =
     if (k.length <= 12) "••••••" else k.take(8) + "••••••" + k.takeLast(4)
 
 @Composable
-private fun CurrentFishVoice(c: AppController) {
+private fun CurrentFishVoice(c: AppController, pickingNarrator: Boolean) {
     val recents = c.recents()
-    SectionCard("Выбранный голос", "🎧") {
+    SectionCard("Выбранные голоса", "🎧") {
         val title = c.prefs.getString(Prefs.KEY_FISH_VOICE_TITLE, null).also { c.tick }
         val id = c.fishVoiceId
+        Text("💬 Основной (диалоги)", color = Palette.TextDim, fontSize = 12.sp)
+        Spacer(Modifier.height(6.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            VoiceAvatar(c.prefs.getString(Prefs.KEY_FISH_VOICE_COVER, null), title ?: "Fish", 52.dp)
+            VoiceAvatar(c.prefs.getString(Prefs.KEY_FISH_VOICE_COVER, null), title ?: "Fish", 48.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(title ?: if (id.isBlank()) "Голос по умолчанию" else "Свой голос", color = Palette.TextMain, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (id.isBlank()) "выберите голос в каталоге ниже" else id.take(12) + "…", color = Palette.TextDim, fontSize = 12.sp)
             }
-            val pid = c.playingId
-            PlayCircle(pid != null && recents.none { it.id == pid }, { c.previewCurrent() })
+            PlayCircle(c.playingId == "__current__", { c.previewCurrent() }, size = 40.dp)
+        }
+        Spacer(Modifier.height(12.dp))
+        val narId = c.fishNarratorVoiceId
+        val narTitle = c.fishNarratorTitle
+        Text("📖 Рассказчик и мысли", color = Palette.TextDim, fontSize = 12.sp)
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            VoiceAvatar(c.fishNarratorCover, narTitle ?: "📖", 42.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    narTitle ?: if (narId.isBlank()) "Как основной" else "Второй голос",
+                    color = Palette.TextMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    if (narId.isBlank()) "переключите вкладку «Рассказчик» ниже, чтобы задать отдельный" else "прямоугольные рамки и мысли",
+                    color = Palette.TextDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (narId.isNotBlank()) {
+                PlayCircle(c.playingId == "__narrator__", { c.previewFishNarrator() }, size = 36.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "✕",
+                    color = Palette.TextDim, fontSize = 16.sp,
+                    modifier = Modifier.clip(CircleShape).clickable { c.clearFishNarratorVoice() }.padding(8.dp)
+                )
+            }
         }
         if (recents.isNotEmpty()) {
             Spacer(Modifier.height(14.dp))
-            Text("Недавние", color = Palette.TextDim, fontSize = 13.sp)
+            Text(
+                if (pickingNarrator) "Недавние (нажмите → назначить рассказчику)" else "Недавние",
+                color = Palette.TextDim, fontSize = 13.sp
+            )
             Spacer(Modifier.height(8.dp))
+            val activeId = if (pickingNarrator) narId else id
             LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(recents, key = { it.id }) { r ->
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.width(68.dp).clip(RoundedCornerShape(12.dp)).clickable { c.selectFishVoice(r) }.padding(4.dp)
+                        modifier = Modifier.width(68.dp).clip(RoundedCornerShape(12.dp)).clickable {
+                            if (pickingNarrator) c.selectFishNarratorVoice(r) else c.selectFishVoice(r)
+                        }.padding(4.dp)
                     ) {
                         Box(
                             Modifier.clip(CircleShape)
-                                .background(if (r.id == id && c.isFish) Palette.brand else androidx.compose.ui.graphics.SolidColor(Color.Transparent))
+                                .background(if (r.id == activeId && c.isFish) Palette.brand else androidx.compose.ui.graphics.SolidColor(Color.Transparent))
                                 .padding(2.dp)
                         ) { VoiceAvatar(r.cover, r.title, 48.dp) }
                         Spacer(Modifier.height(4.dp))

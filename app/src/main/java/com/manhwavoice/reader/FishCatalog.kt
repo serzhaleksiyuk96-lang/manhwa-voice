@@ -120,6 +120,29 @@ object FishCatalog {
             .putString(Prefs.KEY_FISH_VOICE_TITLE, v.title)
             .putString(Prefs.KEY_FISH_VOICE_COVER, v.cover)
             .apply()
+        addRecent(p, v)
+    }
+
+    /** Второй голос Fish Audio для рассказчика (прямоугольные рамки) и мыслей. */
+    fun selectNarrator(p: SharedPreferences, v: FishVoice) {
+        p.edit()
+            .putString(Prefs.KEY_ENGINE, FishTts.ENGINE_ID)
+            .putString(Prefs.KEY_FISH_NARRATOR_VOICE, v.id)
+            .putString(Prefs.KEY_FISH_NARRATOR_TITLE, v.title)
+            .putString(Prefs.KEY_FISH_NARRATOR_COVER, v.cover)
+            .apply()
+        addRecent(p, v)
+    }
+
+    fun clearNarrator(p: SharedPreferences) {
+        p.edit()
+            .remove(Prefs.KEY_FISH_NARRATOR_VOICE)
+            .remove(Prefs.KEY_FISH_NARRATOR_TITLE)
+            .remove(Prefs.KEY_FISH_NARRATOR_COVER)
+            .apply()
+    }
+
+    private fun addRecent(p: SharedPreferences, v: FishVoice) {
         val list = (listOf(v) + recents(p).filter { it.id != v.id }).take(10)
         val arr = JSONArray()
         for (r in list) arr.put(JSONObject().put("id", r.id).put("title", r.title).put("cover", r.cover ?: ""))

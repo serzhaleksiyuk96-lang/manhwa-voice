@@ -6,7 +6,10 @@ import android.animation.ObjectAnimator
 import android.animation.PropertyValuesHolder
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -14,6 +17,10 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
@@ -42,6 +49,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -57,6 +66,7 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Служба спецвозможностей: плавающая кнопка поверх браузера, снимки экрана,
@@ -71,17 +81,34 @@ class ReaderService : AccessibilityService() {
 
     private lateinit var prefs: SharedPreferences
     private lateinit var wm: WindowManager
+    private lateinit var audioManager: AudioManager
     private lateinit var ocr: OcrEngine
     private var button: TextView? = null
     private var params: WindowManager.LayoutParams? = null
+    private var highlightView: View? = null
+    private var highlightParams: WindowManager.LayoutParams? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = CompletableDeferred<Boolean>()
     private var ttsEngine: String? = null
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val onStartCallbacks = ConcurrentHashMap<String, () -> Unit>()
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var noisyRegistered = false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && loopJob?.isActive == true) {
+                stopReading("Пауза: отключены наушники")
+            }
+        }
+    }
 
     private val memory = TextMemory()
+    private val screenEpoch = AtomicInteger(0)
     @Volatile private var lastFishErrorAt = 0L
+    private var cachedDictRaw: String = ""
+    private var cachedDictRules: List<PronunciationRule> = emptyList()
     private var foregroundPkg: String? = null
     private var readingPkg: String? = null
 
@@ -89,9 +116,11 @@ class ReaderService : AccessibilityService() {
         super.onServiceConnected()
         prefs = Prefs.get(this)
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         ocr = OcrEngine(this)
         initTts()
         showButton()
+        createHighlightOverlay()
         instance = this
     }
 
@@ -128,10 +157,64 @@ class ReaderService : AccessibilityService() {
         stopReading(null)
         button?.let { runCatching { wm.removeView(it) } }
         button = null
+        highlightView?.let { runCatching { wm.removeView(it) } }
+        highlightView = null
         tts?.shutdown()
         scope.cancel()
         if (::ocr.isInitialized) ocr.release()
         super.onDestroy()
+    }
+
+    // ---------------- Аудиофокус и наушники ----------------
+
+    private fun requestAudioFocus() {
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    scope.launch {
+                        if (loopJob?.isActive == true) stopReading("Пауза: воспроизводится другой звук")
+                    }
+                }
+            }
+            .build()
+        audioFocusRequest = req
+        runCatching { audioManager.requestAudioFocus(req) }
+        if (!noisyRegistered) {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(noisyReceiver, filter)
+                }
+                noisyRegistered = true
+            }
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        audioFocusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+        audioFocusRequest = null
+        if (noisyRegistered) {
+            runCatching { unregisterReceiver(noisyReceiver) }
+            noisyRegistered = false
+        }
+    }
+
+    private fun pronunciationRules(): List<PronunciationRule> {
+        val raw = Prefs.pronDict(prefs)
+        if (raw != cachedDictRaw) {
+            cachedDictRaw = raw
+            cachedDictRules = SpeechText.parseDictionary(raw)
+        }
+        return cachedDictRules
     }
 
     // ---------------- Синтез речи ----------------
@@ -153,16 +236,28 @@ class ReaderService : AccessibilityService() {
                 ready.complete(false)
             } else {
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
+                    override fun onStart(utteranceId: String?) {
+                        val cb = utteranceId?.let { onStartCallbacks.remove(it) }
+                        if (cb != null) scope.launch { cb() }
+                    }
                     override fun onDone(utteranceId: String?) {
-                        utteranceId?.let { pending.remove(it)?.complete(true) }
+                        utteranceId?.let {
+                            onStartCallbacks.remove(it)
+                            pending.remove(it)?.complete(true)
+                        }
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        utteranceId?.let { pending.remove(it)?.complete(false) }
+                        utteranceId?.let {
+                            onStartCallbacks.remove(it)
+                            pending.remove(it)?.complete(false)
+                        }
                     }
                     override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        utteranceId?.let { pending.remove(it)?.complete(false) }
+                        utteranceId?.let {
+                            onStartCallbacks.remove(it)
+                            pending.remove(it)?.complete(false)
+                        }
                     }
                 })
                 ready.complete(true)
@@ -181,24 +276,26 @@ class ReaderService : AccessibilityService() {
 
     private var appliedVoiceKey: String? = null
 
-    /** Применяет голос, высоту и скорость, только если они изменились. */
-    private fun applyVoice(engine: TextToSpeech) {
-        val key = "${prefs.getString(Prefs.KEY_VOICE, null)}|${Prefs.pitch(prefs)}|${Prefs.rate(prefs)}"
+    /** Применяет голос (основной или рассказчика), высоту и скорость с учётом стиля реплики. */
+    private fun applyVoice(engine: TextToSpeech, style: SpeechStyle = SpeechStyle.NORMAL) {
+        val key = "${prefs.getString(Prefs.KEY_VOICE, null)}|${prefs.getString(Prefs.KEY_NARRATOR_VOICE, null)}|${Prefs.pitch(prefs)}|${Prefs.rate(prefs)}|${Prefs.emotions(prefs)}|$style"
         if (key != appliedVoiceKey) {
-            Voices.apply(engine, prefs)
+            Voices.apply(engine, prefs, style)
             appliedVoiceKey = key
         }
     }
 
     /** Ставит фразу в очередь синтеза речи. Возвращает «обещание» её окончания. */
-    private fun submit(text: String): CompletableDeferred<Boolean>? {
+    private fun submit(text: String, style: SpeechStyle = SpeechStyle.NORMAL, onStart: (() -> Unit)? = null): CompletableDeferred<Boolean>? {
         val engine = tts ?: return null
         val id = UUID.randomUUID().toString()
         val done = CompletableDeferred<Boolean>()
         pending[id] = done
-        applyVoice(engine)
+        if (onStart != null) onStartCallbacks[id] = onStart
+        applyVoice(engine, style)
         if (engine.speak(text, TextToSpeech.QUEUE_ADD, Bundle(), id) != TextToSpeech.SUCCESS) {
             pending.remove(id)
+            onStartCallbacks.remove(id)
             return null
         }
         return done
@@ -215,15 +312,27 @@ class ReaderService : AccessibilityService() {
     }
 
     /** Произносит фразу и ждёт, пока она договорится. */
-    private suspend fun speak(text: String): Boolean = awaitSpeech(submit(text))
+    private suspend fun speak(text: String, style: SpeechStyle = SpeechStyle.NORMAL, onStart: (() -> Unit)? = null): Boolean =
+        awaitSpeech(submit(text, style, onStart))
 
     // ---------------- Очередь речи ----------------
 
-    /** Что произнести ([say] — вся реплика или её непрочитанное продолжение) и что запомнить. */
-    private class Utterance(val say: String, val remember: String)
+    /**
+     * Что произнести (отдельно подготовлено для Fish Audio и системного голоса),
+     * какие исходные тексты запомнить в [TextMemory], стиль, ритмическая пауза и рамка подсветки.
+     */
+    private class Utterance(
+        val fishSay: String,
+        val systemSay: String,
+        val remember: List<String>,
+        val style: SpeechStyle = SpeechStyle.NORMAL,
+        val pauseBeforeMs: Long = 0L,
+        val screenRect: Rect? = null,
+        val epoch: Int = 0
+    )
 
     /**
-     * Общая очередь речи для всех экранов. Реплики звучат по порядку и без пауз,
+     * Общая очередь речи для всех экранов. Реплики звучат по порядку с живыми паузами,
      * а цикл чтения тем временем может уже листать и распознавать следующий экран.
      */
     private inner class Speaker(scope: CoroutineScope) {
@@ -245,7 +354,7 @@ class ReaderService : AccessibilityService() {
         suspend fun say(u: Utterance) {
             // Не забегать далеко вперёд: следующая реплика ставится, когда звучит предыдущая
             done.first { enqueued - it <= ahead }
-            if (u.remember.isNotBlank()) memory.add(u.remember)
+            for (r in u.remember) if (r.isNotBlank()) memory.add(r)
             unfinished += u
             enqueued++
             ch.send(u)
@@ -270,19 +379,37 @@ class ReaderService : AccessibilityService() {
         private fun finished(u: Utterance) {
             unfinished.remove(u)
             done.value = done.value + 1
-            if (done.value >= enqueued) setState(State.BUSY)
+            if (done.value >= enqueued) {
+                hideHighlight()
+                setState(State.BUSY)
+            }
         }
 
-        /** Системный голос: следующая реплика уже в очереди синтезатора, пока звучит текущая. */
+        private fun highlightFor(u: Utterance) {
+            if (u.screenRect != null && u.epoch == screenEpoch.get()) {
+                showHighlight(u.screenRect, u.style)
+            } else {
+                hideHighlight()
+            }
+        }
+
+        /**
+         * Системный голос: если пауза не нужна и стиль тот же — ставим следующую реплику заранее
+         * без разрыва; при паузе между пузырями или смене стиля/голоса — ждём окончания предыдущей,
+         * выдерживаем микропаузу и безопасно переключаем интонацию/голос.
+         */
         private suspend fun runSystem() {
             val playing = ArrayDeque<Pair<Utterance, CompletableDeferred<Boolean>?>>()
             var closed = false
+            var deferredNext: Utterance? = null
             while (true) {
                 if (playing.isEmpty()) {
-                    if (closed) break
-                    val u = ch.receiveCatching().getOrNull() ?: break
+                    val u = deferredNext?.also { deferredNext = null }
+                        ?: if (closed) break else ch.receiveCatching().getOrNull() ?: break
+                    if (u.pauseBeforeMs > 0L) delay(u.pauseBeforeMs)
                     setState(State.SPEAKING)
-                    playing.addLast(u to submit(u.say))
+                    val d = submit(u.systemSay, u.style) { highlightFor(u) }
+                    playing.addLast(u to d)
                     continue
                 }
                 val (head, headDone) = playing.first()
@@ -297,13 +424,16 @@ class ReaderService : AccessibilityService() {
                         finished(head)
                         Unit
                     }
-                    if (!closed && playing.size < 2) {
+                    if (!closed && playing.size < 2 && deferredNext == null) {
                         ch.onReceiveCatching { r ->
                             val u = r.getOrNull()
                             if (u == null) {
                                 closed = true
+                            } else if (u.pauseBeforeMs > 0L || u.style != head.style) {
+                                // Ждём конца текущей фразы, чтобы выдержать паузу и не сбить голос
+                                deferredNext = u
                             } else {
-                                playing.addLast(u to submit(u.say))
+                                playing.addLast(u to submit(u.systemSay, u.style) { highlightFor(u) })
                             }
                             Unit
                         }
@@ -312,32 +442,41 @@ class ReaderService : AccessibilityService() {
             }
         }
 
-        /** Fish Audio: несколько следующих реплик скачиваются заранее. */
+        /**
+         * Fish Audio: до FISH_PREFETCH реплик готовятся заранее, но одновременно в сеть уходит
+         * не больше 2 запросов (Semaphore), чтобы бесплатная модель не ловила 429.
+         */
         private suspend fun runFish() = coroutineScope {
+            val netLimit = Semaphore(2)
             val play = Channel<Pair<Utterance, Deferred<File?>>>(Channel.UNLIMITED)
             launch {
-                for (u in ch) play.send(u to async(Dispatchers.IO) { fishSynth(u.say) })
+                for (u in ch) {
+                    play.send(u to async(Dispatchers.IO) {
+                        netLimit.withPermit { fishSynth(u.fishSay, u.style) }
+                    })
+                }
                 play.close()
             }
             for ((u, job) in play) {
                 val file = job.await()
+                if (u.pauseBeforeMs > 0L) delay(u.pauseBeforeMs)
                 setState(State.SPEAKING)
+                highlightFor(u)
                 if (file != null) {
-                    try {
-                        if (!FishTts.play(file)) speak(u.say)
-                    } finally {
-                        file.delete()
+                    val (_, clientSpeed) = FishTts.splitSpeed(Prefs.rate(prefs))
+                    if (!FishTts.play(file, clientSpeed, u.style, Prefs.audioFx(prefs))) {
+                        speak(u.systemSay, u.style) { highlightFor(u) }
                     }
                 } else {
-                    speak(u.say)
+                    speak(u.systemSay, u.style) { highlightFor(u) }
                 }
                 finished(u)
             }
         }
     }
 
-    private fun fishSynth(text: String): File? = try {
-        FishTts.synthesize(this, prefs, text)
+    private fun fishSynth(text: String, style: SpeechStyle = SpeechStyle.NORMAL): File? = try {
+        FishTts.synthesize(this, prefs, text, style = style)
     } catch (e: Exception) {
         Log.w(TAG, "Fish Audio failed: ${e.message}")
         val now = SystemClock.uptimeMillis()
@@ -380,7 +519,9 @@ class ReaderService : AccessibilityService() {
         skipBottomCut: Boolean,
         newScreen: Boolean = true
     ): ScreenResult {
+        val screenW = shot.width.toFloat()
         val screenH = shot.height.toFloat()
+        val epoch = screenEpoch.get()
         val ins = insets
         val topPx = ((ins?.top ?: 0f) * screenH).toInt()
         val bottomPx = ((ins?.bottom ?: 0f) * screenH).toInt()
@@ -397,20 +538,69 @@ class ReaderService : AccessibilityService() {
         val regionBottom = prep.regionBottom / prep.h.toFloat()
         if (prep.blank) return ScreenResult(-1, null, regionTop = regionTop, regionBottom = regionBottom)
         val items = prep.items
+        val sx = screenW / prep.w.toFloat()
+        val sy = screenH / prep.h.toFloat()
+        val enableYo = Prefs.restoreYo(prefs)
+        val enableTags = Prefs.emotions(prefs)
+        val allowMerge = Prefs.mergeBubbles(prefs)
+        val basePauseMs = Prefs.pauseBetween(prefs)
+        val rules = pronunciationRules()
         var count = 0
         var found = 0
         var lastTop: Float? = null
         val local = TextMemory()
+
+        // Буфер на 1 реплику для склейки разорванных пузырей («Я думал,» + «что ты жив!»).
+        // Завершённые фразы (. ! ?) отправляются в очередь сразу, без задержки.
+        var bufferedPhrase: Phrase? = null
+        val bufferedRemembers = ArrayList<String>()
+        var lastEmitted: Phrase? = null
+
+        suspend fun flushBuffered() {
+            val ph = bufferedPhrase ?: return
+            val rems = bufferedRemembers.toList()
+            bufferedPhrase = null
+            bufferedRemembers.clear()
+            val fishText = SpeechText.prepareForTts(ph.text, ph.style, forFish = true, enableYo = enableYo, enableTags = enableTags, yo = ocr.yoDict, userRules = rules)
+            val sysText = SpeechText.prepareForTts(ph.text, ph.style, forFish = false, enableYo = enableYo, enableTags = false, yo = ocr.yoDict, userRules = rules)
+            if (sysText.isBlank()) return
+            val pauseMs = SpeechText.pauseBetweenMs(lastEmitted, ph, prep.h, basePauseMs)
+            val rect = Rect(
+                (ph.box.left * sx).roundToInt(),
+                (ph.box.top * sy).roundToInt(),
+                (ph.box.right * sx).roundToInt(),
+                (ph.box.bottom * sy).roundToInt()
+            )
+            speaker.say(Utterance(fishText.ifBlank { sysText }, sysText, rems, ph.style, pauseMs, rect, epoch))
+            lastEmitted = ph
+            count++
+            val top = ph.box.top / prep.h.toFloat()
+            lastTop = lastTop?.let { max(it, top) } ?: top
+        }
+
+        fun looksComplete(text: String): Boolean {
+            val t = text.trim()
+            return t.isNotEmpty() && t.last() in setOf('.', '!', '?') && !t.endsWith("...")
+        }
+
         suspend fun offer(p: Phrase) {
             found++
             if (local.seen(p.text)) return
             // Новая реплика целиком, или продолжение той, что раньше была обрезана краем
             val say = memory.unread(p.text) ?: return
             local.add(p.text)
-            speaker.say(Utterance(say, p.text))
-            count++
-            val top = p.box.top / prep.h.toFloat()
-            lastTop = lastTop?.let { max(it, top) } ?: top
+            val cur = p.copy(text = say)
+            val prev = bufferedPhrase
+            if (allowMerge && prev != null && SpeechText.canMerge(prev, cur, prep.h)) {
+                bufferedPhrase = SpeechText.mergePhrases(prev, cur)
+                bufferedRemembers += p.text
+                if (looksComplete(bufferedPhrase!!.text)) flushBuffered()
+                return
+            }
+            flushBuffered()
+            bufferedPhrase = cur
+            bufferedRemembers += p.text
+            if (!allowMerge || looksComplete(cur.text)) flushBuffered()
         }
         // Быстрое прочтение — по порядку чтения в два потока. Точное (медленное) — по очереди:
         // сначала надписи, похожие на реплики, потом сомнительные (часто это рисунок).
@@ -449,7 +639,7 @@ class ReaderService : AccessibilityService() {
                                 synchronized(queue) { queue.add(Pending(i, r, sig)) }
                                 needsBest[i].complete(true)
                             } else {
-                                val ph = ScreenText.finalPhrase(r, r.checked.phrase)
+                                val ph = ScreenText.finalPhrase(r, r.checked.phrase, prep.medianLetterH)
                                 ocr.cache.put(sig, ph)
                                 results[i].complete(ph)
                                 needsBest[i].complete(false)
@@ -479,7 +669,7 @@ class ReaderService : AccessibilityService() {
                         continue
                     }
                     val ph = try {
-                        ScreenText.finalPhrase(job.read, ocr.secondPass(job.read))
+                        ScreenText.finalPhrase(job.read, ocr.secondPass(job.read), prep.medianLetterH)
                     } catch (c: CancellationException) {
                         throw c
                     } catch (e: Exception) {
@@ -490,10 +680,14 @@ class ReaderService : AccessibilityService() {
                     results[job.i].complete(ph)
                 }
             }
-            // Реплики — по порядку чтения
+            // Реплики — по порядку чтения; сомнительную надпись откладываем в конец,
+            // только если точная модель ещё не успела её дочитать к моменту её очереди
             val later = ArrayList<Int>()
             for (i in items.indices) {
-                if (!items[i].likely && needsBest[i].await()) { later += i; continue }
+                if (!items[i].likely && needsBest[i].await() && !results[i].isCompleted) {
+                    later += i
+                    continue
+                }
                 val ph = results[i].await() ?: continue
                 offer(ph)
             }
@@ -501,6 +695,7 @@ class ReaderService : AccessibilityService() {
                 val ph = results[i].await() ?: continue
                 offer(ph)
             }
+            flushBuffered()
         }
         val cut = prep.cutTop?.let { it / prep.h.toFloat() }
         return ScreenResult(count, lastTop, found, cut, regionTop, regionBottom)
@@ -522,7 +717,9 @@ class ReaderService : AccessibilityService() {
         readingPkg = foregroundPkg
         insets = Prefs.insets(prefs, readingPkg)
         prevSmall = null
-        cacheDir.listFiles()?.filter { it.name.startsWith("fish_") }?.forEach { it.delete() }
+        // Удаляем только старые временные файлы; LRU-кэш fish_cache/ сохраняем
+        cacheDir.listFiles()?.filter { it.name.startsWith("fish_") && it.isFile }?.forEach { it.delete() }
+        requestAudioFocus()
         loopJob = scope.launch {
             try {
                 runLoop()
@@ -532,6 +729,8 @@ class ReaderService : AccessibilityService() {
                 Log.e(TAG, "loop failed", e)
                 toast("Ошибка: ${e.message}")
             } finally {
+                hideHighlight()
+                abandonAudioFocus()
                 setState(State.IDLE)
             }
         }
@@ -539,11 +738,14 @@ class ReaderService : AccessibilityService() {
 
     private fun stopReading(message: String?) {
         // Реплики, которые не успели прозвучать, — забыть, чтобы после паузы прочитать их снова
-        activeSpeaker?.unfinished?.toList()?.forEach { memory.remove(it.remember) }
+        activeSpeaker?.unfinished?.toList()?.forEach { u -> u.remember.forEach { memory.remove(it) } }
         activeSpeaker = null
         loopJob?.cancel()
         loopJob = null
         tts?.stop()
+        onStartCallbacks.clear()
+        hideHighlight()
+        abandonAudioFocus()
         setState(State.IDLE)
         message?.let { toast(it) }
     }
@@ -608,7 +810,7 @@ class ReaderService : AccessibilityService() {
                     }
                     // Дальше листать некуда — дочитываем низ экрана и останавливаемся
                     readScreen(speaker, shot, excl, statusBar, skipTopCut = !firstScreen, skipBottomCut = false, newScreen = false)
-                    speaker.say(Utterance("Конец главы.", ""))
+                    speaker.say(Utterance("Конец главы.", "Конец главы.", emptyList(), SpeechStyle.NARRATOR, pauseBeforeMs = 300L))
                     speaker.awaitIdle()
                     break
                 }
@@ -647,6 +849,8 @@ class ReaderService : AccessibilityService() {
                     }
                 }
                 scroll(frac, res.regionTop, res.regionBottom)
+                screenEpoch.incrementAndGet()
+                hideHighlight()
                 scrolled = true
                 delay(SETTLE_MS)
             }
@@ -670,22 +874,29 @@ class ReaderService : AccessibilityService() {
     // ---------------- Снимок экрана ----------------
 
     /**
-     * Снимок без нашей кнопки: она прячется на долю секунды, чтобы не закрывать текст под собой.
-     * Если кнопка всё же попала на снимок — возвращается её место, его закрасят.
+     * Снимок без нашей кнопки и рамки подсветки: они прячутся на долю секунды,
+     * чтобы не закрывать текст под собой. Если кнопка всё же попала на снимок — возвращается её место.
      */
     private suspend fun takeCleanShot(): Pair<Bitmap?, Rect?> {
         val b = button
+        val hl = highlightView
         val rect = buttonRect()
-        var hidden = false
+        var hiddenBtn = false
+        var hiddenHl = false
         if (b != null && b.visibility == View.VISIBLE) {
             b.visibility = View.INVISIBLE
-            hidden = true
-            delay(HIDE_MS)
+            hiddenBtn = true
         }
+        if (hl != null && hl.visibility == View.VISIBLE) {
+            hl.visibility = View.INVISIBLE
+            hiddenHl = true
+        }
+        if (hiddenBtn || hiddenHl) delay(HIDE_MS)
         val shot = try {
             takeShot()
         } finally {
-            if (hidden) b?.visibility = View.VISIBLE
+            if (hiddenBtn) b?.visibility = View.VISIBLE
+            if (hiddenHl && hl?.visibility == View.INVISIBLE) hl.visibility = View.VISIBLE
         }
         if (shot == null) return null to null
         return shot to (if (rect != null && buttonVisibleIn(shot, rect)) rect else null)
@@ -856,6 +1067,72 @@ class ReaderService : AccessibilityService() {
         wm.addView(tv, lp)
         button = tv
         params = lp
+    }
+
+    // ---------------- Подсветка текущего озвучиваемого пузыря ----------------
+
+    private fun createHighlightOverlay() {
+        val v = View(this).apply { visibility = View.GONE }
+        val lp = WindowManager.LayoutParams(
+            1, 1,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+        runCatching {
+            wm.addView(v, lp)
+            highlightView = v
+            highlightParams = lp
+        }
+    }
+
+    private fun showHighlight(rect: Rect, style: SpeechStyle) {
+        if (!Prefs.highlightBubble(prefs)) {
+            hideHighlight()
+            return
+        }
+        val v = highlightView ?: return
+        val lp = highlightParams ?: return
+        val dp = resources.displayMetrics.density
+        val pad = (6 * dp).toInt()
+        val bounds = wm.currentWindowMetrics.bounds
+        val left = (rect.left - pad).coerceIn(0, max(0, bounds.width() - 10))
+        val top = (rect.top - pad).coerceIn(0, max(0, bounds.height() - 10))
+        val right = (rect.right + pad).coerceIn(left + 10, bounds.width())
+        val bottom = (rect.bottom + pad).coerceIn(top + 10, bounds.height())
+
+        val accent = when (style) {
+            SpeechStyle.SHOUT -> 0xFFF43F5E.toInt()
+            SpeechStyle.NARRATOR -> 0xFFFBBF24.toInt()
+            SpeechStyle.THOUGHT -> 0xFFA78BFA.toInt()
+            SpeechStyle.WHISPER -> 0xFFC4B5FD.toInt()
+            SpeechStyle.SYSTEM -> 0xFF38BDF8.toInt()
+            SpeechStyle.NORMAL -> 0xFF8B5CF6.toInt()
+        }
+        val fill = (accent and 0x00FFFFFF) or 0x1A000000
+        v.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 14 * dp
+            setColor(fill)
+            setStroke((2.5f * dp).roundToInt().coerceAtLeast(2), accent)
+        }
+        lp.x = left
+        lp.y = top
+        lp.width = right - left
+        lp.height = bottom - top
+        v.visibility = View.VISIBLE
+        runCatching { wm.updateViewLayout(v, lp) }
+    }
+
+    private fun hideHighlight() {
+        val v = highlightView ?: return
+        if (v.visibility != View.GONE) v.visibility = View.GONE
     }
 
     private fun buttonRect(): Rect? {

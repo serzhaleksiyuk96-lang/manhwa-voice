@@ -47,8 +47,24 @@ object Prefs {
 
     private const val KEY_INSETS = "insets_"
 
+    /** Пауза между соседними репликами одного экрана, мс */
+    fun pauseBetween(p: SharedPreferences) = p.getInt(KEY_PAUSE_BETWEEN, DEFAULT_PAUSE_BETWEEN).toLong()
+    /** Восстанавливать букву «ё» перед озвучкой */
+    fun restoreYo(p: SharedPreferences) = p.getBoolean(KEY_YO, true)
+    /** Живые эмоции: теги в Fish Audio и динамическая интонация в системном голосе */
+    fun emotions(p: SharedPreferences) = p.getBoolean(KEY_EMOTIONS, true)
+    /** Аудио-эффекты: эхо для мыслей, фильтр Системы, акцент на крике */
+    fun audioFx(p: SharedPreferences) = p.getBoolean(KEY_AUDIO_FX, true)
+    /** Склеивать разорванные на два пузыря предложения в одну реплику */
+    fun mergeBubbles(p: SharedPreferences) = p.getBoolean(KEY_MERGE_BUBBLES, true)
+    /** Подсвечивать текущий озвучиваемый пузырь поверх страницы */
+    fun highlightBubble(p: SharedPreferences) = p.getBoolean(KEY_HIGHLIGHT, true)
+    /** Пользовательский словарь произношений («Сон Джин-Ву = Сон Джинву») */
+    fun pronDict(p: SharedPreferences) = p.getString(KEY_PRON_DICT, "").orEmpty()
+
     const val DEFAULT_PAUSE_TEXT = 200
     const val DEFAULT_PAUSE_EMPTY = 600
+    const val DEFAULT_PAUSE_BETWEEN = 220
 
     /** Высота голоса, 50..200 (%) */
     fun pitch(p: SharedPreferences) = p.getInt(KEY_PITCH, 100) / 100f
@@ -57,15 +73,27 @@ object Prefs {
     const val KEY_PITCH = "pitch"
     const val KEY_ENGINE = "tts_engine"
     const val KEY_VOICE = "tts_voice"
+    const val KEY_NARRATOR_VOICE = "tts_narrator_voice"
     const val KEY_FISH_KEY = "fish_key"
     const val KEY_FISH_VOICE = "fish_voice"
     const val KEY_FISH_FREE = "fish_free"
+    const val KEY_FISH_MODEL = "fish_model"
     const val KEY_FISH_VOICE_TITLE = "fish_voice_title"
     const val KEY_FISH_VOICE_COVER = "fish_voice_cover"
+    const val KEY_FISH_NARRATOR_VOICE = "fish_narrator_voice"
+    const val KEY_FISH_NARRATOR_TITLE = "fish_narrator_title"
+    const val KEY_FISH_NARRATOR_COVER = "fish_narrator_cover"
     const val KEY_FISH_RECENTS = "fish_recents"
     const val KEY_SCROLL = "scroll"
     const val KEY_PAUSE_TEXT = "pause_text"
     const val KEY_PAUSE_EMPTY = "pause_empty"
+    const val KEY_PAUSE_BETWEEN = "pause_between"
+    const val KEY_YO = "restore_yo"
+    const val KEY_EMOTIONS = "voice_emotions"
+    const val KEY_AUDIO_FX = "audio_fx"
+    const val KEY_MERGE_BUBBLES = "merge_bubbles"
+    const val KEY_HIGHLIGHT = "highlight_bubble"
+    const val KEY_PRON_DICT = "pron_dict"
     const val KEY_BTN_X = "btn_x"
     const val KEY_BTN_Y = "btn_y"
 }
@@ -136,15 +164,20 @@ object Voices {
         return "Голос ${index + 1} · $net\n${v.name}"
     }
 
-    /** Применяет сохранённые голос, высоту и скорость. */
-    fun apply(tts: TextToSpeech, p: SharedPreferences) {
-        val name = p.getString(Prefs.KEY_VOICE, null)
+    /** Применяет голос (основной или рассказчика), высоту и скорость с учётом стиля реплики. */
+    fun apply(tts: TextToSpeech, p: SharedPreferences, style: SpeechStyle = SpeechStyle.NORMAL) {
+        val wantNarrator = SpeechText.roleOf(style) == VoiceRole.NARRATOR
+        val narratorName = if (wantNarrator) p.getString(Prefs.KEY_NARRATOR_VOICE, null)?.takeIf { it.isNotBlank() } else null
+        val name = narratorName ?: p.getString(Prefs.KEY_VOICE, null)
         if (name != null && tts.voice?.name != name) {
             russianVoices(tts).firstOrNull { it.name == name }?.let { tts.setVoice(it) }
         } else if (name == null && tts.voice?.locale?.language != "ru") {
             tts.setLanguage(RU)
         }
-        tts.setPitch(Prefs.pitch(p))
-        tts.setSpeechRate(Prefs.rate(p))
+        val (rateMul, pitchMul) = if (Prefs.emotions(p)) SpeechText.systemProsody(style) else (1f to 1f)
+        // Если для рассказчика выбран отдельный голос — не сдвигаем ему высоту, чтобы звучал естественно
+        val effPitchMul = if (narratorName != null) 1f else pitchMul
+        tts.setPitch((Prefs.pitch(p) * effPitchMul).coerceIn(0.5f, 2.0f))
+        tts.setSpeechRate((Prefs.rate(p) * rateMul).coerceIn(0.5f, 2.0f))
     }
 }

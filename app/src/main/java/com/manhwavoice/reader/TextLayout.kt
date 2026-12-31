@@ -18,7 +18,14 @@ data class Box(val left: Int, val top: Int, val right: Int, val bottom: Int) {
 
 data class OcrWord(val text: String, val box: Box, val conf: Float)
 
-data class Phrase(val text: String, val box: Box, val conf: Double = 0.0)
+data class Phrase(
+    val text: String,
+    val box: Box,
+    val conf: Double = 0.0,
+    val style: SpeechStyle = SpeechStyle.NORMAL,
+    val allCaps: Boolean = false,
+    val letterH: Int = 0
+)
 
 object TextLayout {
 
@@ -50,12 +57,40 @@ object TextLayout {
 
     private fun isCyr(c: Char) = c in 'А'..'я' || c == 'Ё' || c == 'ё'
 
+    // Латинские RPG-термины, которые постоянно встречаются в манхве про «Систему»
+    private val RPG_LATIN = setOf(
+        "hp", "mp", "xp", "exp", "sp", "lvl", "lv", "npc", "gm", "pvp", "vip", "ok",
+        "atk", "def", "str", "agi", "int", "vit", "luk", "dps", "sss", "ss"
+    )
+    private val RPG_RANK = Regex("(?i)^[sabcdef]{1,3}[-–—]?(ранг\\p{L}*|класс\\p{L}*|уров\\p{L}*)$")
+    private val LVL_NUM = Regex("(?i)^lv\\.?\\d{1,4}$")
+    private val VOWEL_SCREAM = setOf('а', 'о', 'у', 'э', 'и', 'ы', 'я', 'ю', 'е')
+
+    /** Популярный RPG/комиксный термин с латиницей (HP, MP, S-ранг, Lv.10). */
+    fun isRpgToken(raw: String): Boolean {
+        val core = raw.trim().trim { !it.isLetterOrDigit() && it != '-' && it != '.' }
+        if (core.isEmpty()) return false
+        val low = core.lowercase()
+        return low in RPG_LATIN || RPG_RANK.matches(core) || LVL_NUM.matches(core)
+    }
+
+    /** Эмоциональный крик из повторяющихся гласных («АААА!», «ОООО!»). */
+    private fun isVowelScream(lc: String, conf: Float): Boolean =
+        lc.length in 3..12 && lc.toSet().size == 1 && lc[0] in VOWEL_SCREAM && conf >= 65f
+
+    /** Почти вся строка набрана КАПСОМ (до вызова fixCase). */
+    fun isAllCaps(s: String): Boolean {
+        val letters = s.filter { it.isLetter() }
+        return letters.length >= 2 && letters.count { it.isUpperCase() } >= letters.length * 0.75
+    }
+
     /**
      * Убирает из слова посторонние значки (©, @, | и т.п.), которые OCR находит в рисунке,
      * и заменяет похожие латинские буквы и цифры (0→О, 3→З) на русские.
      */
     fun cleanWord(s: String): String {
         var t = s.trim().filter { it.isLetterOrDigit() || it in KEEP_PUNCT }
+        if (isRpgToken(t)) return t
         val letters = t.filter { it.isLetter() }
         if (letters.isEmpty()) return t
         val hasCyr = letters.any { isCyr(it) }
@@ -286,6 +321,7 @@ object TextLayout {
         val kept = ArrayList<OcrWord>()
         for (w in cleaned) {
             if (w.text.none { it.isLetter() }) { kept += w; continue }   // число
+            if (isRpgToken(w.text) && w.conf >= 55f) { kept += w; continue }
             val t = w.text
             val letters = t.count { it.isLetter() }
             val cyr = t.count { isCyr(it) }
@@ -300,7 +336,10 @@ object TextLayout {
                 if (w.conf < 60f) doubtful = true
                 continue
             }
-            if (lc.length >= 4 && lc.toSet().size == 1) { doubtful = true; continue }
+            if (lc.length >= 4 && lc.toSet().size == 1) {
+                if (isVowelScream(lc, w.conf)) kept += w else doubtful = true
+                continue
+            }
             val (cw, trust) = checkWord(w)
             if (cw == null) doubtful = true
             else if (trust == Trust.DOUBT) {
@@ -323,12 +362,14 @@ object TextLayout {
             val known = kept.sumOf { w -> val c = core(w.text); if (c in lex) c.length else 0 }
             if (known < letters * 0.35 && kept.map { it.conf }.average() < 55) return Checked(null, true)
         }
-        val text = joinLines(kept)
+        val rawJoined = joinLinesRaw(kept)
+        val caps = isAllCaps(rawJoined)
+        val text = fixCase(rawJoined)
         if (text.isBlank()) return Checked(null, true)
         val conf = kept.map { it.conf }.average()
         // Длинная реплика с одним редким словом — не повод перечитывать её целиком точной моделью
         if (conf < 65 || doubtLetters > letters * 0.12 || (letters < 12 && doubtLetters > 0)) doubtful = true
-        return Checked(Phrase(text, box, conf), doubtful)
+        return Checked(Phrase(text, box, conf, allCaps = caps), doubtful)
     }
 
     /**
@@ -367,6 +408,12 @@ object TextLayout {
         var strong = 0
         var weak = 0
         for (raw in text.split(' ')) {
+            if (isRpgToken(raw)) {
+                val len = raw.count { it.isLetter() }.coerceAtLeast(2)
+                total += len
+                strong += len
+                continue
+            }
             val c = core(raw)
             if (c.isEmpty()) continue
             val len = c.count { it.isLetter() }
@@ -376,6 +423,7 @@ object TextLayout {
                 k.length == 1 -> if (k in SINGLE_OK) weak += len
                 k.length == 2 -> if (k in TWO_OK || k in SHORT_OK) weak += len
                 k.length == 3 -> if ((lex.rankOf(k) ?: Int.MAX_VALUE) <= 20_000) strong += len
+                isVowelScream(k, conf.toFloat()) -> strong += len
                 else -> if (c in lex) strong += len
             }
         }
@@ -636,7 +684,9 @@ object TextLayout {
         return hs[hs.size / 2].toDouble()
     }
 
-    fun joinLines(g: List<OcrWord>): String {
+    fun joinLines(g: List<OcrWord>): String = fixCase(joinLinesRaw(g))
+
+    private fun joinLinesRaw(g: List<OcrWord>): String {
         val avgH = medianHeight(g)
         val sorted = g.sortedBy { it.box.centerY }
         val lines = mutableListOf<MutableList<OcrWord>>()
@@ -660,8 +710,7 @@ object TextLayout {
                 sb.append(s)
             }
         }
-        val text = sb.toString().replace(Regex("\\s+"), " ").trim()
-        return fixCase(text)
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
     }
 
     /**
@@ -674,10 +723,12 @@ object TextLayout {
         val upper = letters.count { it.isUpperCase() }
         if (upper < letters.length * 0.5) {
             // текст в обычном регистре, но отдельные слова капсом («СЕЙЧАС») — их тоже в строчные,
-            // иначе синтезатор может прочитать их по буквам
+            // иначе синтезатор может прочитать их по буквам (RPG-термины вроде HP/MP сохраняем)
             return s.split(' ').joinToString(" ") { wd ->
-                val l = wd.filter { it.isLetter() }
-                if (l.length >= 2 && l.all { it.isUpperCase() }) wd.lowercase() else wd
+                if (isRpgToken(wd)) wd else {
+                    val l = wd.filter { it.isLetter() }
+                    if (l.length >= 2 && l.all { it.isUpperCase() }) wd.lowercase() else wd
+                }
             }
         }
         val lower = s.lowercase()

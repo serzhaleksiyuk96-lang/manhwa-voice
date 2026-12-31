@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -41,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.manhwavoice.reader.AppController
 import com.manhwavoice.reader.Prefs
+import com.manhwavoice.reader.SpeechText
 import java.util.Locale
 
 @Composable
@@ -57,6 +60,7 @@ fun MainScreen(c: AppController, openVoices: () -> Unit) {
         StatusHero(c)
         VoiceCard(c, openVoices)
         ReadingCard(c)
+        PronunciationCard(c)
         UpdateCard(c)
         HelpCard()
         Text(
@@ -182,6 +186,7 @@ private fun ReadingCard(c: AppController) {
     SectionCard("Чтение", "📖") {
         ValueSlider("Скорость речи", c.int(Prefs.KEY_RATE, 100), 50..200, { "$it%" }) { c.setInt(Prefs.KEY_RATE, it) }
         ValueSlider("Шаг прокрутки", c.int(Prefs.KEY_SCROLL, 60), 40..75, { "$it% экрана" }) { c.setInt(Prefs.KEY_SCROLL, it) }
+        ValueSlider("Пауза между репликами", c.int(Prefs.KEY_PAUSE_BETWEEN, Prefs.DEFAULT_PAUSE_BETWEEN), 0..1000, ::seconds) { c.setInt(Prefs.KEY_PAUSE_BETWEEN, it) }
         ValueSlider("Пауза после текста", c.int(Prefs.KEY_PAUSE_TEXT, Prefs.DEFAULT_PAUSE_TEXT), 0..3000, ::seconds) { c.setInt(Prefs.KEY_PAUSE_TEXT, it) }
         ValueSlider("Пауза на кадрах без текста", c.int(Prefs.KEY_PAUSE_EMPTY, Prefs.DEFAULT_PAUSE_EMPTY), 200..4000, ::seconds) { c.setInt(Prefs.KEY_PAUSE_EMPTY, it) }
         Spacer(Modifier.height(6.dp))
@@ -197,19 +202,110 @@ private fun ReadingCard(c: AppController) {
             ToggleChip("Манга  ←", rtl) { c.setBool(Prefs.KEY_RTL, true) }
         }
         Spacer(Modifier.height(14.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Листать заранее", color = Palette.TextMain, fontSize = 15.sp)
+        SettingSwitch(
+            "Листать заранее",
+            "Пока звучит последняя реплика, страница уже листается и распознаётся дальше — паузы между экранами почти нет",
+            c.bool(Prefs.KEY_EARLY_SCROLL, true)
+        ) { c.setBool(Prefs.KEY_EARLY_SCROLL, it) }
+        Spacer(Modifier.height(10.dp))
+        SettingSwitch(
+            "Восстанавливать букву «ё»",
+            "«еще → ещё», «пошел → пошёл», «убьет → убьёт» — без неверных ударений, работает офлайн",
+            c.bool(Prefs.KEY_YO, true)
+        ) { c.setBool(Prefs.KEY_YO, it) }
+        Spacer(Modifier.height(10.dp))
+        SettingSwitch(
+            "Склеивать разорванные пузыри",
+            "Объединяет одно предложение, разбитое на два соседних пузыря, для естественной интонации",
+            c.bool(Prefs.KEY_MERGE_BUBBLES, true)
+        ) { c.setBool(Prefs.KEY_MERGE_BUBBLES, it) }
+        Spacer(Modifier.height(10.dp))
+        SettingSwitch(
+            "Подсвечивать читаемый пузырь",
+            "Цветная рамка поверх текущей реплики на экране (цвет зависит от стиля: диалог, крик, рассказчик, Система)",
+            c.bool(Prefs.KEY_HIGHLIGHT, true)
+        ) { c.setBool(Prefs.KEY_HIGHLIGHT, it) }
+    }
+}
+
+@Composable
+private fun SettingSwitch(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Palette.TextMain, fontSize = 15.sp)
+            Text(subtitle, color = Palette.TextDim, fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(checkedTrackColor = Palette.Violet, checkedThumbColor = Color.White)
+        )
+    }
+}
+
+@Composable
+private fun PronunciationCard(c: AppController) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val raw = c.str(Prefs.KEY_PRON_DICT)
+    val count = SpeechText.parseDictionary(raw).size
+    SectionCard(
+        "Словарь произношений", "📝",
+        trailing = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (count > 0) {
+                    Pill("$count")
+                    Spacer(Modifier.width(4.dp))
+                }
                 Text(
-                    "Пока звучит последняя реплика, страница уже листается и распознаётся дальше — паузы между экранами почти нет",
+                    if (open) "▲" else "▼",
+                    color = Palette.TextDim,
+                    modifier = Modifier.clickable { open = !open }.padding(8.dp)
+                )
+            }
+        }
+    ) {
+        Text(
+            "Имена героев и термины, которые голос читает неправильно. По одному правилу на строку: слово = как читать.",
+            color = Palette.TextDim, fontSize = 13.sp
+        )
+        AnimatedVisibility(open) {
+            Column(Modifier.padding(top = 10.dp)) {
+                OutlinedTextField(
+                    value = raw,
+                    onValueChange = { c.setStr(Prefs.KEY_PRON_DICT, it) },
+                    placeholder = {
+                        Text(
+                            "Сон Джин-Ву = Сон Джинву\nмурим = мури́м\nданьтянь = дань-тянь",
+                            color = Palette.TextDim, fontSize = 13.sp
+                        )
+                    },
+                    minLines = 3,
+                    maxLines = 8,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Palette.Violet,
+                        unfocusedBorderColor = Palette.Outline,
+                        focusedContainerColor = Palette.Bg,
+                        unfocusedContainerColor = Palette.Bg,
+                        focusedTextColor = Palette.TextMain,
+                        unfocusedTextColor = Palette.TextMain,
+                        cursorColor = Palette.Pink
+                    )
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Поддерживаются разделители = и ->. Изменения применяются сразу.",
                     color = Palette.TextDim, fontSize = 12.sp
                 )
             }
-            Spacer(Modifier.width(10.dp))
-            Switch(
-                checked = c.bool(Prefs.KEY_EARLY_SCROLL, true),
-                onCheckedChange = { c.setBool(Prefs.KEY_EARLY_SCROLL, it) },
-                colors = SwitchDefaults.colors(checkedTrackColor = Palette.Violet, checkedThumbColor = Color.White)
+        }
+        if (!open) {
+            Text(
+                if (count > 0) "Редактировать словарь ($count)" else "Добавить имена и термины",
+                color = Palette.VioletLight, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                modifier = Modifier.clickable { open = true }.padding(top = 6.dp)
             )
         }
     }
